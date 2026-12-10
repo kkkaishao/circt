@@ -571,21 +571,34 @@ struct StmtVisitor {
           if (auto defOp = maybeConst.getDefiningOp<moore::ConstantOp>())
             itemConsts.push_back(defOp.getValueAttr());
 
+          // Compare packed structs and arrays as simple bit vectors.
+          Value lhs = caseExpr;
+          auto isAggregate = [](Type type) {
+            return isa<moore::PackedType>(type) &&
+                   !isa<moore::IntType, moore::TimeType>(type);
+          };
+          if (isAggregate(lhs.getType()) || isAggregate(value.getType())) {
+            lhs = context.convertToSimpleBitVector(lhs);
+            value = context.convertToSimpleBitVector(value);
+            if (!lhs || !value)
+              return failure();
+          }
+
           // Generate the appropriate equality operator. A case statement with
           // real operands uses ordinary equality (`==`) per IEEE 1800 § 11.4.5,
           // not case-equality; wildcard case kinds on reals are illegal SV.
           switch (caseStmt.condition) {
           case CaseStatementCondition::Normal:
             if (isa<moore::RealType>(caseExpr.getType()))
-              cond = moore::EqRealOp::create(builder, itemLoc, caseExpr, value);
+              cond = moore::EqRealOp::create(builder, itemLoc, lhs, value);
             else
-              cond = moore::CaseEqOp::create(builder, itemLoc, caseExpr, value);
+              cond = moore::CaseEqOp::create(builder, itemLoc, lhs, value);
             break;
           case CaseStatementCondition::WildcardXOrZ:
-            cond = moore::CaseXZEqOp::create(builder, itemLoc, caseExpr, value);
+            cond = moore::CaseXZEqOp::create(builder, itemLoc, lhs, value);
             break;
           case CaseStatementCondition::WildcardJustZ:
-            cond = moore::CaseZEqOp::create(builder, itemLoc, caseExpr, value);
+            cond = moore::CaseZEqOp::create(builder, itemLoc, lhs, value);
             break;
           case CaseStatementCondition::Inside:
             llvm_unreachable("Inside condition has been handled already");

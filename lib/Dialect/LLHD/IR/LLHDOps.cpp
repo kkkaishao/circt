@@ -156,6 +156,9 @@ getIntegerSubelementIndexMap(Type type, Value value) {
   return destructured;
 }
 
+// The most elements of an array that SROA splits a signal into.
+static constexpr uint64_t kMaxDestructuredElements = 4096;
+
 static std::optional<DenseMap<Attribute, Type>>
 getSubelementIndexMap(Type type, Value value) {
   // Handle IntegerType specially; destructuring integers into individual
@@ -163,6 +166,10 @@ getSubelementIndexMap(Type type, Value value) {
   // map dynamically.
   if (auto intType = dyn_cast<IntegerType>(type)) {
     return getIntegerSubelementIndexMap(intType, value);
+  } else if (auto array = dyn_cast<hw::ArrayType>(type);
+             array && array.getNumElements() > kMaxDestructuredElements) {
+    // An array of more elements, as a memory, stays one signal.
+    return {};
   } else {
     auto destructurable = llvm::dyn_cast<DestructurableTypeInterface>(type);
     if (!destructurable)

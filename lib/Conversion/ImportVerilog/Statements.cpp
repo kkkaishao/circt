@@ -19,12 +19,26 @@
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
+#include "slang/syntax/AllSyntax.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace mlir;
 using namespace circt;
 using namespace ImportVerilog;
+
+/// Returns whether the declaration of `var` holds the keyword `static`.
+static bool isExplicitlyStatic(const slang::ast::VariableSymbol &var) {
+  const auto *syntax = var.getSyntax();
+  if (!syntax || !syntax->parent ||
+      syntax->parent->kind != slang::syntax::SyntaxKind::DataDeclaration)
+    return false;
+  const auto &declaration =
+      syntax->parent->as<slang::syntax::DataDeclarationSyntax>();
+  return llvm::any_of(declaration.modifiers, [](auto token) {
+    return token.kind == slang::parsing::TokenKind::StaticKeyword;
+  });
+}
 
 /// Build the message printed by the `$printtimescale` system task. If a module
 /// instance or `$unit` is passed as argument, report that scope's time scale;
@@ -375,6 +389,30 @@ struct StmtVisitor {
     auto type = context.convertType(*var.getDeclaredType());
     if (!type)
       return failure();
+
+    // A static variable of a procedure that runs repeatedly keeps its value
+    // across the runs and is initialized once, as a variable of the module.
+    OpBuilder::InsertionGuard guard(builder);
+    if (var.lifetime == slang::ast::VariableLifetime::Static) {
+      const auto *init = var.getInitializer();
+      auto *parent = builder.getInsertionBlock()->getParentOp();
+      auto procedure = dyn_cast<moore::ProcedureOp>(parent);
+      if (!procedure)
+        procedure = parent->getParentOfType<moore::ProcedureOp>();
+      if (!procedure) {
+        if (init && isExplicitlyStatic(var))
+          return mlir::emitError(loc)
+                 << "static variable `" << var.name
+                 << "` with an initializer in a function is not supported";
+      } else if (procedure.getKind() != moore::ProcedureKind::Initial &&
+                 procedure.getKind() != moore::ProcedureKind::Final) {
+        if (init && context.evaluateConstant(*init).bad())
+          return mlir::emitError(loc)
+                 << "static variable `" << var.name
+                 << "` with an initializer that is not constant";
+        builder.setInsertionPoint(procedure);
+      }
+    }
 
     Value initial;
     if (const auto *init = var.getInitializer()) {

@@ -628,3 +628,22 @@ endprimitive
 module TestNoActiveTransitions(input logic d, output logic q);
   udp_no_active_transitions u_nat (q, d);
 endmodule
+
+// -----
+module StaticInFunction;
+  function int f();
+    // expected-error @below {{static variable `t` with an initializer in a function is not supported}}
+    static int t = 0;
+    return t;
+  endfunction
+  initial $display(f());
+endmodule
+
+// -----
+module StaticNotConstant(input int a);
+  always @(a) begin
+    // expected-error @below {{static variable `t` with an initializer that is not constant}}
+    static int t = a;
+    t = t + 1;
+  end
+endmodule

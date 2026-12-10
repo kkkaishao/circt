@@ -14,6 +14,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringSet.h"
 
@@ -32,6 +33,18 @@ namespace {
 
 static bool isRefOrNetType(Type ty) { return isa<RefType, NetType>(ty); }
 
+static Type nestedValueType(Type ty) {
+  if (auto r = dyn_cast<RefType>(ty))
+    return r.getNestedType();
+  if (auto n = dyn_cast<NetType>(ty))
+    return n.getNestedType();
+  return {};
+}
+
+static bool isStateHolder(Operation *op) {
+  return isa<VariableOp, NetOp, AssignedVariableOp>(op);
+}
+
 static void collectRootRefs(Value ref, SmallVectorImpl<Value> &roots,
                             SmallVectorImpl<Value> &extraOperands) {
   DenseSet<Value> visited;
@@ -41,7 +54,7 @@ static void collectRootRefs(Value ref, SmallVectorImpl<Value> &roots,
     if (!visited.insert(cur).second)
       continue;
     Operation *def = cur.getDefiningOp();
-    if (!def || isa<VariableOp, NetOp, AssignedVariableOp>(def)) {
+    if (!def || isStateHolder(def)) {
       roots.push_back(cur);
       continue;
     }
@@ -74,17 +87,10 @@ static bool isCombProcedure(ProcedureOp proc) {
   return false;
 }
 
-static bool isObserverSink(Operation *op) {
-  if (auto dpi = dyn_cast<FuncDPICallOp>(op))
-    return dpi.getNumResults() == 0;
-  StringRef name = op->getName().getStringRef();
-  return name.starts_with("moore.builtin.display") ||
-         name.starts_with("moore.builtin.fdisplay") ||
-         name.starts_with("moore.builtin.write") ||
-         name.starts_with("moore.builtin.fwrite") ||
-         name.starts_with("moore.builtin.finish") ||
-         name.starts_with("moore.builtin.stop") ||
-         name.starts_with("moore.builtin.severity");
+static bool isUnsupportedCombOp(Operation *op) {
+  if (isa<FuncDPICallOp, InstanceOp, WaitEventOp, WaitDelayOp>(op))
+    return true;
+  return op->getName().getStringRef().starts_with("moore.builtin.");
 }
 
 static DenseMap<Block *, SmallVector<Value>>
@@ -110,10 +116,9 @@ computeControlDeps(Region &region) {
       continue;
     Block *t = cbr.getTrueDest();
     Block *f = cbr.getFalseDest();
-    for (Block &b : region) {
+    for (Block &b : region)
       if (reach[t].contains(&b) != reach[f].contains(&b))
         deps[&b].push_back(cbr.getCondition());
-    }
   }
   return deps;
 }
@@ -158,42 +163,9 @@ static Value buildZero(OpBuilder &b, Location loc, Type ty) {
   return {};
 }
 
-struct StubActorsPass
-    : public circt::moore::impl::StubActorsBase<StubActorsPass> {
-  using StubActorsBase::StubActorsBase;
-
-  void runOnOperation() override;
-
-private:
-  // Cached combinational output -> input index dependencies per module.
-  DenseMap<SVModuleOp, SmallVector<SmallVector<unsigned>>> combCache;
-  DenseSet<SVModuleOp> combInProgress;
-
-  ArrayRef<SmallVector<unsigned>> analyzeComb(SVModuleOp mod,
-                                              SymbolTable &syms);
-  LogicalResult stubModule(SVModuleOp mod, SymbolTable &syms);
-};
-
-ArrayRef<SmallVector<unsigned>> StubActorsPass::analyzeComb(SVModuleOp mod,
-                                                            SymbolTable &syms) {
-  auto it = combCache.find(mod);
-  if (it != combCache.end())
-    return it->second;
-
-  auto output = dyn_cast<OutputOp>(mod.getBody()->getTerminator());
-  unsigned numOutputs = output ? output.getNumOperands() : 0;
-  if (!combInProgress.insert(mod).second) {
-    auto &res = combCache[mod];
-    res.resize(numOutputs);
-    return res;
-  }
-
-  Block *body = mod.getBody();
-  DenseMap<Value, unsigned> argIndex;
-  for (auto [i, arg] : llvm::enumerate(body->getArguments()))
-    argIndex[arg] = i;
-
-  // Combinational drivers of every module-level variable/net.
+// Collects driver RHS values for every module-level variable/net.
+static DenseMap<Value, SmallVector<Value>>
+collectDrivers(Block *body, bool combOnly) {
   DenseMap<Value, SmallVector<Value>> drivers;
   auto addDriver = [&](Value dstRef, Value src, ArrayRef<Value> conds) {
     SmallVector<Value> roots, extras;
@@ -215,7 +187,7 @@ ArrayRef<SmallVector<unsigned>> StubActorsPass::analyzeComb(SVModuleOp mod,
     } else if (auto assign = dyn_cast<ContinuousAssignOp>(op)) {
       addDriver(assign.getDst(), assign.getSrc(), {});
     } else if (auto proc = dyn_cast<ProcedureOp>(op)) {
-      if (!isCombProcedure(proc))
+      if (combOnly && !isCombProcedure(proc))
         continue;
       auto ctrl = computeControlDeps(proc.getBody());
       proc.walk([&](Operation *inner) {
@@ -240,52 +212,90 @@ ArrayRef<SmallVector<unsigned>> StubActorsPass::analyzeComb(SVModuleOp mod,
       });
     }
   }
+  return drivers;
+}
 
-  auto traceInputs = [&](Value rootVal) {
-    DenseSet<unsigned> found;
-    DenseSet<Value> visited;
-    SmallVector<Value> work = {rootVal};
-    while (!work.empty()) {
-      Value v = work.pop_back_val();
-      if (!v || !visited.insert(v).second)
-        continue;
-      if (auto ait = argIndex.find(v); ait != argIndex.end()) {
-        found.insert(ait->second);
-        continue;
-      }
-      if (auto barg = dyn_cast<BlockArgument>(v)) {
-        Block *blk = barg.getOwner();
-        unsigned idx = barg.getArgNumber();
-        for (Block *pred : blk->getPredecessors()) {
-          if (auto br = dyn_cast<BranchOpInterface>(pred->getTerminator())) {
-            for (unsigned s = 0, e = pred->getNumSuccessors(); s < e; ++s) {
-              if (pred->getSuccessor(s) == blk) {
-                auto ops = br.getSuccessorOperands(s);
-                if (idx < ops.size())
-                  work.push_back(ops[idx]);
-              }
+static StringRef stateHolderName(Value v) {
+  Operation *def = v.getDefiningOp();
+  if (auto var = dyn_cast_or_null<VariableOp>(def))
+    if (auto n = var.getName())
+      return *n;
+  if (auto net = dyn_cast_or_null<NetOp>(def))
+    if (auto n = net.getName())
+      return *n;
+  if (auto avar = dyn_cast_or_null<AssignedVariableOp>(def))
+    if (auto n = avar.getName())
+      return *n;
+  return "";
+}
+
+struct StubActorsPass
+    : public circt::moore::impl::StubActorsBase<StubActorsPass> {
+  using StubActorsBase::StubActorsBase;
+
+  void runOnOperation() override;
+
+private:
+  DenseMap<SVModuleOp, SmallVector<SmallVector<unsigned>>> combCache;
+  DenseSet<SVModuleOp> combInProgress;
+
+  SmallVector<unsigned> traceInputs(
+      ArrayRef<Value> roots, const DenseMap<Value, unsigned> &argIndex,
+      const DenseMap<Value, SmallVector<Value>> &drivers,
+      SymbolTable &syms, bool combOnly);
+  ArrayRef<SmallVector<unsigned>> analyzeComb(SVModuleOp mod,
+                                              SymbolTable &syms);
+  LogicalResult stubModule(SVModuleOp mod, StringRef origDef,
+                           SymbolTable &syms);
+};
+
+SmallVector<unsigned> StubActorsPass::traceInputs(
+    ArrayRef<Value> roots, const DenseMap<Value, unsigned> &argIndex,
+    const DenseMap<Value, SmallVector<Value>> &drivers, SymbolTable &syms,
+    bool combOnly) {
+  DenseSet<unsigned> found;
+  DenseSet<Value> visited;
+  SmallVector<Value> work(roots.begin(), roots.end());
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    if (!v || !visited.insert(v).second)
+      continue;
+    if (auto ait = argIndex.find(v); ait != argIndex.end()) {
+      found.insert(ait->second);
+      continue;
+    }
+    if (auto barg = dyn_cast<BlockArgument>(v)) {
+      Block *blk = barg.getOwner();
+      unsigned idx = barg.getArgNumber();
+      for (Block *pred : blk->getPredecessors()) {
+        if (auto br = dyn_cast<BranchOpInterface>(pred->getTerminator())) {
+          for (unsigned s = 0, e = pred->getNumSuccessors(); s < e; ++s) {
+            if (pred->getSuccessor(s) == blk) {
+              auto ops = br.getSuccessorOperands(s);
+              if (idx < ops.size())
+                work.push_back(ops[idx]);
             }
           }
         }
-        continue;
       }
-      Operation *def = v.getDefiningOp();
-      if (!def)
-        continue;
-      if (isa<VariableOp, NetOp, AssignedVariableOp>(def)) {
-        if (auto dit = drivers.find(v); dit != drivers.end())
-          work.append(dit->second.begin(), dit->second.end());
-        continue;
-      }
-      if (auto read = dyn_cast<ReadOp>(def)) {
-        SmallVector<Value> roots, extras;
-        collectRootRefs(read.getInput(), roots, extras);
-        for (Value r : roots)
-          work.push_back(r);
-        for (Value e : extras)
-          work.push_back(e);
-        continue;
-      }
+      continue;
+    }
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      continue;
+    if (isStateHolder(def)) {
+      if (auto dit = drivers.find(v); dit != drivers.end())
+        work.append(dit->second.begin(), dit->second.end());
+      continue;
+    }
+    if (auto read = dyn_cast<ReadOp>(def)) {
+      SmallVector<Value> rts, extras;
+      collectRootRefs(read.getInput(), rts, extras);
+      work.append(rts.begin(), rts.end());
+      work.append(extras.begin(), extras.end());
+      continue;
+    }
+    if (combOnly) {
       if (auto inst = dyn_cast<InstanceOp>(def)) {
         auto callee =
             syms.lookup<SVModuleOp>(inst.getModuleNameAttr().getAttr());
@@ -293,38 +303,58 @@ ArrayRef<SmallVector<unsigned>> StubActorsPass::analyzeComb(SVModuleOp mod,
           continue;
         auto calleeComb = analyzeComb(callee, syms);
         unsigned resIdx = cast<OpResult>(v).getResultNumber();
-        if (resIdx < calleeComb.size()) {
+        if (resIdx < calleeComb.size())
           for (unsigned inIdx : calleeComb[resIdx])
             if (inIdx < inst.getNumOperands())
               work.push_back(inst.getOperand(inIdx));
-        }
         continue;
-      }
-      if (isa<FuncDPICallOp>(def) ||
-          def->getName().getStringRef().starts_with("moore.builtin."))
-        continue;
-      for (Value opnd : def->getOperands())
-        work.push_back(opnd);
-      for (Region &reg : def->getRegions()) {
-        reg.walk([&](Operation *nested) {
-          if (isa<ReadOp>(nested)) {
-            work.push_back(nested->getResult(0));
-            return;
-          }
-          for (Value opnd : nested->getOperands())
-            work.push_back(opnd);
-        });
       }
     }
-    SmallVector<unsigned> sorted(found.begin(), found.end());
-    llvm::sort(sorted);
-    return sorted;
-  };
+    // Conservatively follow all operands (including DPI calls) and nested
+    // regions.
+    for (Value opnd : def->getOperands())
+      work.push_back(opnd);
+    for (Region &reg : def->getRegions()) {
+      reg.walk([&](Operation *nested) {
+        if (isa<ReadOp>(nested)) {
+          work.push_back(nested->getResult(0));
+          return;
+        }
+        for (Value opnd : nested->getOperands())
+          work.push_back(opnd);
+      });
+    }
+  }
+  SmallVector<unsigned> sorted(found.begin(), found.end());
+  llvm::sort(sorted);
+  return sorted;
+}
 
+ArrayRef<SmallVector<unsigned>> StubActorsPass::analyzeComb(SVModuleOp mod,
+                                                            SymbolTable &syms) {
+  auto it = combCache.find(mod);
+  if (it != combCache.end())
+    return it->second;
+
+  auto output = dyn_cast<OutputOp>(mod.getBody()->getTerminator());
+  unsigned numOutputs = output ? output.getNumOperands() : 0;
+  if (!combInProgress.insert(mod).second) {
+    auto &res = combCache[mod];
+    res.resize(numOutputs);
+    return res;
+  }
+
+  Block *body = mod.getBody();
+  DenseMap<Value, unsigned> argIndex;
+  for (auto [i, arg] : llvm::enumerate(body->getArguments()))
+    argIndex[arg] = i;
+
+  auto drivers = collectDrivers(body, /*combOnly=*/true);
   SmallVector<SmallVector<unsigned>> result(numOutputs);
   if (output) {
     for (unsigned j = 0; j < numOutputs; ++j)
-      result[j] = traceInputs(output.getOperand(j));
+      result[j] =
+          traceInputs({output.getOperand(j)}, argIndex, drivers, syms, true);
   }
 
   combInProgress.erase(mod);
@@ -332,18 +362,41 @@ ArrayRef<SmallVector<unsigned>> StubActorsPass::analyzeComb(SVModuleOp mod,
   return insIt->second;
 }
 
-LogicalResult StubActorsPass::stubModule(SVModuleOp mod, SymbolTable &syms) {
+static void populateStubBody(SVModuleOp mod, ArrayRef<Type> outputTypes) {
+  if (mod.getBodyRegion().empty()) {
+    Block *b = new Block();
+    mod.getBodyRegion().push_back(b);
+    for (const hw::ModulePort &p : mod.getModuleType().getPorts())
+      if (p.dir != hw::ModulePort::Direction::Output)
+        b->addArgument(p.type, mod.getLoc());
+  }
+  Block *body = mod.getBody();
+  for (Operation &op : *body)
+    op.dropAllReferences();
+  while (!body->empty())
+    body->back().erase();
+  OpBuilder b = OpBuilder::atBlockEnd(body);
+  SmallVector<Value> zeros;
+  zeros.reserve(outputTypes.size());
+  for (Type ty : outputTypes)
+    zeros.push_back(buildZero(b, mod.getLoc(), ty));
+  OutputOp::create(b, mod.getLoc(), zeros);
+}
+
+LogicalResult StubActorsPass::stubModule(SVModuleOp mod, StringRef origDef,
+                                         SymbolTable &syms) {
   Block *body = mod.getBody();
   auto output = dyn_cast<OutputOp>(body->getTerminator());
   hw::ModuleType modType = mod.getModuleType();
   SmallVector<StringAttr> inputNames, outputNames;
-  SmallVector<Type> outputTypes;
+  SmallVector<Type> inputTypes, outputTypes;
   for (const hw::ModulePort &p : modType.getPorts()) {
     if (p.dir == hw::ModulePort::Direction::Output) {
       outputNames.push_back(p.name);
       outputTypes.push_back(p.type);
     } else {
       inputNames.push_back(p.name);
+      inputTypes.push_back(p.type);
     }
   }
   DenseMap<Value, unsigned> argIndex;
@@ -355,136 +408,28 @@ LogicalResult StubActorsPass::stubModule(SVModuleOp mod, SymbolTable &syms) {
   }
 
   bool hasBody = !body->without_terminator().empty();
-
-  // Collect ALL drivers (combinational + sequential) for backward demand and
-  // clock tracing.
-  DenseMap<Value, SmallVector<Value>> allDrivers;
-  auto addAllDriver = [&](Value dstRef, Value src, ArrayRef<Value> conds) {
-    SmallVector<Value> roots, extras;
-    collectRootRefs(dstRef, roots, extras);
-    for (Value root : roots) {
-      auto &list = allDrivers[root];
-      list.push_back(src);
-      list.append(extras.begin(), extras.end());
-      list.append(conds.begin(), conds.end());
-    }
-  };
-
-  for (Operation &op : body->without_terminator()) {
-    if (auto net = dyn_cast<NetOp>(op)) {
-      if (Value v = net.getAssignment())
-        allDrivers[net.getResult()].push_back(v);
-    } else if (auto avar = dyn_cast<AssignedVariableOp>(op)) {
-      allDrivers[avar.getResult()].push_back(avar.getInput());
-    } else if (auto assign = dyn_cast<ContinuousAssignOp>(op)) {
-      addAllDriver(assign.getDst(), assign.getSrc(), {});
-    } else if (auto proc = dyn_cast<ProcedureOp>(op)) {
-      auto ctrl = computeControlDeps(proc.getBody());
-      proc.walk([&](Operation *inner) {
-        Value dst, src;
-        if (auto ba = dyn_cast<BlockingAssignOp>(inner)) {
-          dst = ba.getDst();
-          src = ba.getSrc();
-        } else if (auto nba = dyn_cast<NonBlockingAssignOp>(inner)) {
-          dst = nba.getDst();
-          src = nba.getSrc();
-        } else if (auto a = dyn_cast<ContinuousAssignOp>(inner)) {
-          dst = a.getDst();
-          src = a.getSrc();
-        } else {
-          return;
-        }
-        SmallVector<Value> conds;
-        if (auto cit = ctrl.find(inner->getBlock()); cit != ctrl.end())
-          conds.append(cit->second.begin(), cit->second.end());
-        collectEnclosingConditions(inner, proc, conds);
-        addAllDriver(dst, src, conds);
-      });
-    }
-  }
-
-  // Backward traversal over allDrivers + SSA to find all inputs reaching a set
-  // of root values.
-  auto traceBackwardAll = [&](ArrayRef<Value> roots) {
-    DenseSet<unsigned> foundInputs;
-    DenseSet<Value> visited;
-    SmallVector<Value> work(roots.begin(), roots.end());
-    while (!work.empty()) {
-      Value v = work.pop_back_val();
-      if (!v || !visited.insert(v).second)
-        continue;
-      if (auto ait = argIndex.find(v); ait != argIndex.end()) {
-        foundInputs.insert(ait->second);
-        continue;
-      }
-      if (auto barg = dyn_cast<BlockArgument>(v)) {
-        Block *blk = barg.getOwner();
-        unsigned idx = barg.getArgNumber();
-        for (Block *pred : blk->getPredecessors()) {
-          if (auto br = dyn_cast<BranchOpInterface>(pred->getTerminator())) {
-            for (unsigned s = 0, e = pred->getNumSuccessors(); s < e; ++s) {
-              if (pred->getSuccessor(s) == blk) {
-                auto ops = br.getSuccessorOperands(s);
-                if (idx < ops.size())
-                  work.push_back(ops[idx]);
-              }
-            }
-          }
-        }
-        continue;
-      }
-      Operation *def = v.getDefiningOp();
-      if (!def)
-        continue;
-      if (isa<VariableOp, NetOp, AssignedVariableOp>(def)) {
-        if (auto dit = allDrivers.find(v); dit != allDrivers.end())
-          work.append(dit->second.begin(), dit->second.end());
-        continue;
-      }
-      if (auto read = dyn_cast<ReadOp>(def)) {
-        SmallVector<Value> rts, extras;
-        collectRootRefs(read.getInput(), rts, extras);
-        work.append(rts.begin(), rts.end());
-        work.append(extras.begin(), extras.end());
-        continue;
-      }
-      for (Value opnd : def->getOperands())
-        work.push_back(opnd);
-      for (Region &reg : def->getRegions()) {
-        reg.walk([&](Operation *nested) {
-          if (isa<ReadOp>(nested)) {
-            work.push_back(nested->getResult(0));
-            return;
-          }
-          for (Value opnd : nested->getOperands())
-            work.push_back(opnd);
-        });
-      }
-    }
-    return foundInputs;
-  };
+  auto allDrivers = hasBody ? collectDrivers(body, /*combOnly=*/false)
+                            : DenseMap<Value, SmallVector<Value>>();
 
   // 1. Detect clock inputs from WaitEventOp / DetectEventOp.
   DenseSet<unsigned> clockInputs;
   DenseMap<unsigned, unsigned> clockScore;
   for (auto proc : body->getOps<ProcedureOp>()) {
     SmallVector<Value> eventVals;
-    bool hasNonObserverWrite = false;
+    bool hasStateOrDPI = false;
     proc.walk([&](Operation *inner) {
       if (auto det = dyn_cast<DetectEventOp>(inner))
         eventVals.push_back(det.getInput());
-      if (isa<BlockingAssignOp, NonBlockingAssignOp, ContinuousAssignOp>(inner))
-        hasNonObserverWrite = true;
-      if (auto dpi = dyn_cast<FuncDPICallOp>(inner))
-        if (dpi.getNumResults() > 0)
-          hasNonObserverWrite = true;
+      if (isa<BlockingAssignOp, NonBlockingAssignOp, ContinuousAssignOp,
+              FuncDPICallOp>(inner))
+        hasStateOrDPI = true;
     });
     if (eventVals.empty())
       continue;
-    DenseSet<unsigned> clks = traceBackwardAll(eventVals);
-    for (unsigned idx : clks) {
+    for (unsigned idx :
+         traceInputs(eventVals, argIndex, allDrivers, syms, false)) {
       clockInputs.insert(idx);
-      clockScore[idx] += hasNonObserverWrite ? 10 : 1;
+      clockScore[idx] += hasStateOrDPI ? 10 : 1;
     }
   }
   StringAttr detectedClock;
@@ -505,57 +450,8 @@ LogicalResult StubActorsPass::stubModule(SVModuleOp mod, SymbolTable &syms) {
     combDeps.resize(outputNames.size());
   }
 
-  // 3. Infer observer inputs: inputs not reaching outputs, instances, or
-  // non-void DPI calls, and reaching at least one observer sink.
-  DenseSet<unsigned> observerInputs;
-  if (auto explicitObs = mod->getAttrOfType<ArrayAttr>("rsim.port_observer")) {
-    for (Attribute a : explicitObs)
-      if (auto it = inputByName.find(cast<StringAttr>(a).getValue());
-          it != inputByName.end())
-        observerInputs.insert(it->second);
-  }
-  if (hasBody) {
-    SmallVector<Value> nonObsRoots;
-    if (output)
-      nonObsRoots.append(output.operand_begin(), output.operand_end());
-    mod.walk([&](Operation *op) {
-      if (auto inst = dyn_cast<InstanceOp>(op)) {
-        nonObsRoots.append(inst.operand_begin(), inst.operand_end());
-      } else if (auto dpi = dyn_cast<FuncDPICallOp>(op)) {
-        if (dpi.getNumResults() > 0) {
-          nonObsRoots.append(dpi.operand_begin(), dpi.operand_end());
-          if (auto proc = op->getParentOfType<ProcedureOp>()) {
-            auto ctrl = computeControlDeps(proc.getBody());
-            if (auto cit = ctrl.find(op->getBlock()); cit != ctrl.end())
-              nonObsRoots.append(cit->second.begin(), cit->second.end());
-            collectEnclosingConditions(op, proc, nonObsRoots);
-          }
-        }
-      }
-    });
-    DenseSet<unsigned> nonObsInputs = traceBackwardAll(nonObsRoots);
-
-    SmallVector<Value> obsRoots;
-    mod.walk([&](Operation *op) {
-      if (!isObserverSink(op))
-        return;
-      obsRoots.append(op->operand_begin(), op->operand_end());
-      if (auto proc = op->getParentOfType<ProcedureOp>()) {
-        auto ctrl = computeControlDeps(proc.getBody());
-        if (auto cit = ctrl.find(op->getBlock()); cit != ctrl.end())
-          obsRoots.append(cit->second.begin(), cit->second.end());
-        collectEnclosingConditions(op, proc, obsRoots);
-      }
-    });
-    DenseSet<unsigned> obsReachable = traceBackwardAll(obsRoots);
-
-    for (unsigned idx : obsReachable) {
-      if (!clockInputs.contains(idx) && !nonObsInputs.contains(idx))
-        observerInputs.insert(idx);
-    }
-  }
-
-  // Merge explicit `rsim.port_comb` attributes.
+  // Record explicit `rsim.port_comb` outputs; these stay opaque comb.
+  DenseSet<unsigned> explicitCombOutputs;
   if (auto explicitComb =
           mod->getAttrOfType<DictionaryAttr>("rsim.port_comb")) {
     llvm::StringMap<unsigned> outputByName;
@@ -566,89 +462,369 @@ LogicalResult StubActorsPass::stubModule(SVModuleOp mod, SymbolTable &syms) {
       if (oit == outputByName.end())
         continue;
       unsigned j = oit->second;
+      explicitCombOutputs.insert(j);
       StringRef spec = cast<StringAttr>(na.getValue()).getValue();
       DenseSet<unsigned> deps(combDeps[j].begin(), combDeps[j].end());
       if (spec.empty()) {
-        if (deps.empty()) {
+        if (deps.empty())
           for (unsigned i = 0; i < inputNames.size(); ++i)
-            if (!clockInputs.contains(i) && !observerInputs.contains(i))
+            if (!clockInputs.contains(i))
               deps.insert(i);
-        }
       } else {
         SmallVector<StringRef> parts;
         spec.split(parts, ',', -1, /*KeepEmpty=*/false);
-        for (StringRef p : parts) {
-          p = p.trim();
-          if (auto iit = inputByName.find(p); iit != inputByName.end())
+        for (StringRef p : parts)
+          if (auto iit = inputByName.find(p.trim()); iit != inputByName.end())
             deps.insert(iit->second);
-        }
       }
       combDeps[j].assign(deps.begin(), deps.end());
       llvm::sort(combDeps[j]);
     }
   }
 
-  // Filter clock & observer inputs out of combDeps, and emit `rsim.actor_comb`.
-  MLIRContext *ctx = mod.getContext();
-  SmallVector<NamedAttribute> combEntries;
-  for (unsigned j = 0; j < outputNames.size(); ++j) {
-    SmallVector<StringRef> names;
-    for (unsigned idx : combDeps[j]) {
-      if (idx < inputNames.size() && !clockInputs.contains(idx) &&
-          !observerInputs.contains(idx))
-        names.push_back(inputNames[idx].getValue());
+  // 3. Try transparent combinational shell preservation: peel outputs whose
+  //    combinational cone uses only pure combinational ops, module inputs, and
+  //    direct reads of sequential/core variables.
+  llvm::SetVector<Operation *> keepOps;
+  llvm::SetVector<Value> peeledCoreVars;
+  SmallVector<unsigned> peeledOutputs;
+
+  if (hasBody && output) {
+    // Classify module-level variables/nets into pure-comb vs core.
+    DenseSet<Value> seqDrivenVars;
+    DenseMap<Value, SmallVector<Operation *>> combDriverOps;
+    DenseMap<Operation *, SmallVector<Value>> procDrivenVars;
+    for (Operation &op : body->without_terminator()) {
+      if (auto net = dyn_cast<NetOp>(op)) {
+        if (net.getAssignment())
+          combDriverOps[net.getResult()].push_back(&op);
+      } else if (auto avar = dyn_cast<AssignedVariableOp>(op)) {
+        combDriverOps[avar.getResult()].push_back(&op);
+      } else if (auto assign = dyn_cast<ContinuousAssignOp>(op)) {
+        SmallVector<Value> roots, extras;
+        collectRootRefs(assign.getDst(), roots, extras);
+        for (Value r : roots)
+          combDriverOps[r].push_back(&op);
+      } else if (auto proc = dyn_cast<ProcedureOp>(op)) {
+        bool comb = isCombProcedure(proc);
+        proc.walk([&](Operation *inner) {
+          Value dst;
+          if (auto ba = dyn_cast<BlockingAssignOp>(inner))
+            dst = ba.getDst();
+          else if (auto nba = dyn_cast<NonBlockingAssignOp>(inner))
+            dst = nba.getDst();
+          else if (auto a = dyn_cast<ContinuousAssignOp>(inner))
+            dst = a.getDst();
+          else
+            return;
+          SmallVector<Value> roots, extras;
+          collectRootRefs(dst, roots, extras);
+          for (Value r : roots) {
+            if (comb) {
+              combDriverOps[r].push_back(&op);
+              procDrivenVars[&op].push_back(r);
+            } else {
+              seqDrivenVars.insert(r);
+            }
+          }
+        });
+      }
     }
-    if (names.empty())
-      continue;
-    llvm::sort(names);
-    names.erase(std::unique(names.begin(), names.end()), names.end());
-    SmallVector<Attribute> attrs;
-    for (StringRef n : names)
-      attrs.push_back(StringAttr::get(ctx, n));
-    combEntries.emplace_back(outputNames[j], ArrayAttr::get(ctx, attrs));
+    auto isPureCombVar = [&](Value v) {
+      return !seqDrivenVars.contains(v) && combDriverOps.count(v);
+    };
+
+    for (unsigned j = 0; j < outputNames.size(); ++j) {
+      if (explicitCombOutputs.contains(j))
+        continue;
+      bool hasNonClkDep = llvm::any_of(combDeps[j], [&](unsigned idx) {
+        return idx < inputNames.size() && !clockInputs.contains(idx);
+      });
+      if (!hasNonClkDep)
+        continue;
+
+      llvm::SetVector<Operation *> localOps;
+      llvm::SetVector<Value> localCoreVars;
+      DenseSet<Value> visitedVals;
+      DenseSet<Operation *> visitedOps;
+      SmallVector<Value> work = {output.getOperand(j)};
+      bool ok = true;
+
+      auto enqueueOp = [&](Operation *op) -> bool {
+        if (!op || !visitedOps.insert(op).second)
+          return true;
+        if (op->getBlock() != body)
+          return true;
+        if (isUnsupportedCombOp(op))
+          return false;
+        if (auto proc = dyn_cast<ProcedureOp>(op)) {
+          if (!isCombProcedure(proc))
+            return false;
+          for (Value driven : procDrivenVars.lookup(op))
+            if (!isPureCombVar(driven))
+              return false;
+          bool bad = false;
+          proc.walk([&](Operation *inner) {
+            if (isUnsupportedCombOp(inner))
+              bad = true;
+            if (auto r = dyn_cast<ReadOp>(inner))
+              work.push_back(r.getResult());
+            for (Value opnd : inner->getOperands())
+              if (opnd.getParentBlock() == body)
+                work.push_back(opnd);
+          });
+          if (bad)
+            return false;
+          localOps.insert(op);
+          return true;
+        }
+        localOps.insert(op);
+        for (Value opnd : op->getOperands())
+          work.push_back(opnd);
+        for (Region &reg : op->getRegions()) {
+          bool bad = false;
+          reg.walk([&](Operation *nested) {
+            if (isUnsupportedCombOp(nested))
+              bad = true;
+            for (Value opnd : nested->getOperands())
+              if (opnd.getParentBlock() == body)
+                work.push_back(opnd);
+          });
+          if (bad)
+            return false;
+        }
+        return true;
+      };
+
+      while (!work.empty() && ok) {
+        Value v = work.pop_back_val();
+        if (!v || !visitedVals.insert(v).second)
+          continue;
+        if (argIndex.count(v))
+          continue;
+        Operation *def = v.getDefiningOp();
+        if (!def) {
+          ok = false;
+          break;
+        }
+        if (isStateHolder(def)) {
+          if (isPureCombVar(v)) {
+            localOps.insert(def);
+            for (Operation *drv : combDriverOps.lookup(v))
+              if (!enqueueOp(drv)) {
+                ok = false;
+                break;
+              }
+          } else {
+            Type valTy = nestedValueType(v.getType());
+            if (!valTy) {
+              ok = false;
+              break;
+            }
+            localCoreVars.insert(v);
+          }
+          continue;
+        }
+        if (auto read = dyn_cast<ReadOp>(def)) {
+          Value ref = read.getInput();
+          Operation *refDef = ref.getDefiningOp();
+          if (refDef && isStateHolder(refDef) && !isPureCombVar(ref)) {
+            Type valTy = nestedValueType(ref.getType());
+            if (!valTy) {
+              ok = false;
+              break;
+            }
+            localCoreVars.insert(ref);
+            // Direct reads of core vars will be replaced by core instance
+            // outputs, so do not mark the ReadOp itself as kept.
+            continue;
+          }
+          if (!enqueueOp(def)) {
+            ok = false;
+            break;
+          }
+          continue;
+        }
+        if (!enqueueOp(def)) {
+          ok = false;
+          break;
+        }
+      }
+
+      if (ok) {
+        peeledOutputs.push_back(j);
+        for (Operation *op : localOps)
+          keepOps.insert(op);
+        for (Value cv : localCoreVars)
+          peeledCoreVars.insert(cv);
+      }
+    }
   }
-  if (!combEntries.empty())
-    mod->setAttr("rsim.actor_comb", DictionaryAttr::get(ctx, combEntries));
+
+  // Helper to build `rsim.actor_comb` dictionary for a subset of outputs.
+  MLIRContext *ctx = mod.getContext();
+  auto buildCombDict = [&](ArrayRef<unsigned> outIndices) -> DictionaryAttr {
+    SmallVector<NamedAttribute> entries;
+    for (unsigned j : outIndices) {
+      SmallVector<StringRef> names;
+      for (unsigned idx : combDeps[j])
+        if (idx < inputNames.size() && !clockInputs.contains(idx))
+          names.push_back(inputNames[idx].getValue());
+      if (names.empty())
+        continue;
+      llvm::sort(names);
+      names.erase(std::unique(names.begin(), names.end()), names.end());
+      SmallVector<Attribute> attrs;
+      for (StringRef n : names)
+        attrs.push_back(StringAttr::get(ctx, n));
+      entries.emplace_back(outputNames[j], ArrayAttr::get(ctx, attrs));
+    }
+    return entries.empty() ? DictionaryAttr()
+                           : DictionaryAttr::get(ctx, entries);
+  };
+
+  // Case A: Transparent combinational shell preserved; extract inner core.
+  if (!peeledOutputs.empty()) {
+    DenseSet<unsigned> peeledSet(peeledOutputs.begin(), peeledOutputs.end());
+    SmallVector<unsigned> coreDirectOutputs;
+    SmallVector<hw::ModulePort> corePorts;
+    for (auto [name, ty] : llvm::zip(inputNames, inputTypes))
+      corePorts.push_back({name, ty, hw::ModulePort::Input});
+
+    llvm::StringSet<> usedOutNames;
+    SmallVector<Type> coreOutTypes;
+    for (unsigned j = 0; j < outputNames.size(); ++j) {
+      if (peeledSet.contains(j))
+        continue;
+      coreDirectOutputs.push_back(j);
+      corePorts.push_back(
+          {outputNames[j], outputTypes[j], hw::ModulePort::Output});
+      coreOutTypes.push_back(outputTypes[j]);
+      usedOutNames.insert(outputNames[j].getValue());
+    }
+    SmallVector<Value> coreVarList(peeledCoreVars.begin(),
+                                   peeledCoreVars.end());
+    for (auto [idx, cv] : llvm::enumerate(coreVarList)) {
+      std::string base = stateHolderName(cv).str();
+      if (base.empty())
+        base = "core_state_" + std::to_string(idx);
+      std::string uname = base;
+      for (unsigned k = 0; !usedOutNames.insert(uname).second; ++k)
+        uname = base + "_" + std::to_string(k);
+      Type valTy = nestedValueType(cv.getType());
+      corePorts.push_back(
+          {StringAttr::get(ctx, uname), valTy, hw::ModulePort::Output});
+      coreOutTypes.push_back(valTy);
+    }
+
+    // Verify all core output types can be stubbed with zero constants.
+    OpBuilder checkB(mod);
+    bool typesOk = true;
+    for (Type ty : coreOutTypes) {
+      if (!isa<IntType, PackedType, UnpackedArrayType, UnpackedStructType>(ty))
+        typesOk = false;
+    }
+    if (typesOk) {
+      // Create unique symbol name for inner core module.
+      std::string baseSym = (mod.getSymName() + "__actor_core").str();
+      std::string coreSym = baseSym;
+      for (unsigned k = 0; syms.lookup(coreSym); ++k)
+        coreSym = baseSym + "_" + std::to_string(k);
+
+      OpBuilder modB(mod);
+      auto coreMod = SVModuleOp::create(
+          modB, mod.getLoc(), StringAttr::get(ctx, coreSym),
+          hw::ModuleType::get(ctx, corePorts));
+      SymbolTable::setSymbolVisibility(coreMod,
+                                       SymbolTable::Visibility::Private);
+      coreMod->setAttr("rsim.actor_core", StringAttr::get(ctx, origDef));
+      if (auto params = mod->getAttr("sv.parameters"))
+        coreMod->setAttr("sv.parameters", params);
+      if (detectedClock)
+        coreMod->setAttr("rsim.actor_clock", detectedClock);
+      if (DictionaryAttr combDict = buildCombDict(coreDirectOutputs))
+        coreMod->setAttr("rsim.actor_comb", combDict);
+      populateStubBody(coreMod, coreOutTypes);
+      syms.insert(coreMod);
+
+      // Instantiate core at the start of `mod`, replace core var reads, and
+      // erase all non-kept operations.
+      OpBuilder b = OpBuilder::atBlockBegin(body);
+      SmallVector<Value> instArgs(body->getArguments().begin(),
+                                  body->getArguments().end());
+      auto coreInst = InstanceOp::create(
+          b, mod.getLoc(), coreOutTypes, StringAttr::get(ctx, "__rsim_core"),
+          FlatSymbolRefAttr::get(ctx, coreSym), instArgs,
+          ArrayAttr::get(ctx, llvm::to_vector_of<Attribute>(inputNames)),
+          ArrayAttr::get(ctx, llvm::map_to_vector(
+                                  coreMod.getModuleType().getOutputNames(),
+                                  [](Attribute a) { return a; })));
+      keepOps.insert(coreInst);
+
+      DenseMap<Value, Value> coreVarReplacement;
+      unsigned numDirect = coreDirectOutputs.size();
+      for (auto [k, cv] : llvm::enumerate(coreVarList))
+        coreVarReplacement[cv] = coreInst.getResult(numDirect + k);
+
+      // Replace direct ReadOps of peeled core variables inside kept ops.
+      SmallVector<ReadOp> readsToReplace;
+      for (Operation *op : keepOps) {
+        op->walk([&](ReadOp r) {
+          if (coreVarReplacement.count(r.getInput()))
+            readsToReplace.push_back(r);
+        });
+      }
+      // Also check top-level ReadOps whose results feed kept ops.
+      for (Operation &op : *body) {
+        if (auto r = dyn_cast<ReadOp>(op))
+          if (coreVarReplacement.count(r.getInput()))
+            readsToReplace.push_back(r);
+      }
+      for (ReadOp r : readsToReplace)
+        r.replaceAllUsesWith(coreVarReplacement.lookup(r.getInput()));
+
+      // Update OutputOp operands for direct Moore outputs to point to coreInst.
+      for (auto [k, j] : llvm::enumerate(coreDirectOutputs))
+        output->setOperand(j, coreInst.getResult(k));
+      keepOps.insert(output);
+
+      // Drop and erase every op in `body` not in `keepOps`.
+      SmallVector<Operation *> toErase;
+      for (Operation &op : *body)
+        if (!keepOps.contains(&op))
+          toErase.push_back(&op);
+      for (Operation *op : toErase)
+        op->dropAllReferences();
+      for (Operation *op : llvm::reverse(toErase))
+        op->erase();
+
+      mod->removeAttr("rsim.port_comb");
+      mod->removeAttr("rsim.actor_comb");
+      mod->removeAttr("rsim.actor_clock");
+      return success();
+    }
+  }
+
+  // Case B: Whole-module stub (empty module, explicit opaque comb, or
+  //         non-peelable comb path).
+  SmallVector<unsigned> allOutIdx;
+  for (unsigned j = 0; j < outputNames.size(); ++j)
+    allOutIdx.push_back(j);
+  if (DictionaryAttr combDict = buildCombDict(allOutIdx))
+    mod->setAttr("rsim.actor_comb", combDict);
   else
     mod->removeAttr("rsim.actor_comb");
-
-  SmallVector<StringRef> obsNames;
-  for (unsigned idx : observerInputs)
-    if (idx < inputNames.size())
-      obsNames.push_back(inputNames[idx].getValue());
-  llvm::sort(obsNames);
-  obsNames.erase(std::unique(obsNames.begin(), obsNames.end()), obsNames.end());
-  if (!obsNames.empty()) {
-    SmallVector<Attribute> attrs;
-    for (StringRef n : obsNames)
-      attrs.push_back(StringAttr::get(ctx, n));
-    mod->setAttr("rsim.actor_observer", ArrayAttr::get(ctx, attrs));
-  } else {
-    mod->removeAttr("rsim.actor_observer");
-  }
-
   if (detectedClock)
     mod->setAttr("rsim.actor_clock", detectedClock);
-
   mod->removeAttr("rsim.port_comb");
-  mod->removeAttr("rsim.port_observer");
 
-  // 4. Stub the module body: drive every output with a zero constant.
-  for (Operation &op : *body)
-    op.dropAllReferences();
-  while (!body->empty())
-    body->back().erase();
-  OpBuilder b = OpBuilder::atBlockEnd(body);
-  SmallVector<Value> zeros;
-  zeros.reserve(outputTypes.size());
   for (Type ty : outputTypes) {
-    Value z = buildZero(b, mod.getLoc(), ty);
-    if (!z)
+    OpBuilder checkB(mod);
+    if (!isa<IntType, PackedType, UnpackedArrayType, UnpackedStructType>(ty))
       return mod.emitError("unsupported output type ")
              << ty << " in actor module";
-    zeros.push_back(z);
   }
-  OutputOp::create(b, mod.getLoc(), zeros);
+  populateStubBody(mod, outputTypes);
   return success();
 }
 
@@ -661,16 +837,16 @@ void StubActorsPass::runOnOperation() {
 
   ModuleOp top = getOperation();
   SymbolTable syms(top);
-  SmallVector<SVModuleOp> matched;
+  SmallVector<std::pair<SVModuleOp, std::string>> matched;
   for (auto mod : top.getOps<SVModuleOp>()) {
     StringRef def = mod.getSymName();
     if (auto attr = mod->getAttrOfType<StringAttr>("sv.definition"))
       def = attr.getValue();
     if (targets.contains(def) || targets.contains(mod.getSymName()))
-      matched.push_back(mod);
+      matched.push_back({mod, def.str()});
   }
-  for (SVModuleOp mod : matched)
-    if (failed(stubModule(mod, syms)))
+  for (auto &[mod, origDef] : matched)
+    if (failed(stubModule(mod, origDef, syms)))
       return signalPassFailure();
 }
 

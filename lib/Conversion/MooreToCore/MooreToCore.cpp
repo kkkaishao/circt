@@ -407,6 +407,9 @@ struct SVModuleOpConversion : public OpConversionPattern<SVModuleOp> {
                                              op.getSymNameAttr(), *portInfo);
     if (auto svAttrs = sv::getSVAttributes(op))
       sv::setSVAttributes(hwModuleOp, svAttrs);
+    for (StringRef name : {"sv.definition", "sv.parameters"})
+      if (auto attr = op->getAttr(name))
+        hwModuleOp->setAttr(name, attr);
     // Make hw.module have the same visibility as the moore.module.
     // The entry/top level module is public, otherwise is private.
     SymbolTable::setSymbolVisibility(hwModuleOp,

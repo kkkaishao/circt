@@ -1700,6 +1700,29 @@ Context::convertModuleHeader(const slang::ast::InstanceBodySymbol *module) {
   // name as we'd expect.
   symbolTable.insert(moduleOp);
 
+  // Keep the name of the definition where the symbol differs from it, and the
+  // values of the integer and string parameters other than localparams.
+  if (moduleOp.getSymName() != StringRef(module->name))
+    moduleOp->setAttr("sv.definition", builder.getStringAttr(module->name));
+  SmallVector<NamedAttribute> params;
+  for (const auto *param : module->getParameters()) {
+    const auto *value = param->symbol.as_if<slang::ast::ParameterSymbol>();
+    if (!value || param->isLocalParam())
+      continue;
+    const auto &constant = value->getValue();
+    Attribute attr;
+    if (constant.isInteger()) {
+      if (auto integer = constant.integer().as<int64_t>())
+        attr = builder.getI64IntegerAttr(*integer);
+    } else if (constant.isString()) {
+      attr = builder.getStringAttr(constant.str());
+    }
+    if (attr)
+      params.emplace_back(builder.getStringAttr(value->name), attr);
+  }
+  if (!params.empty())
+    moduleOp->setAttr("sv.parameters", builder.getDictionaryAttr(params));
+
   // Schedule the body to be lowered.
   moduleWorklist.push(module);
 

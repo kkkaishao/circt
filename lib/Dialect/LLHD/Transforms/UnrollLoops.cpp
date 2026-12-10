@@ -678,8 +678,11 @@ bool UnrollLoopsPass::mergeLatches(Operation *op, Region &body) {
     if (cfgLoop->getLoopLatch())
       continue;
     auto *header = cfgLoop->getHeader();
-    SmallVector<Block *> latches;
-    cfgLoop->getLoopLatches(latches);
+    SmallVector<Block *> predecessors;
+    cfgLoop->getLoopLatches(predecessors);
+    // A block with two edges to the header is a predecessor twice.
+    SmallSetVector<Block *, 4> latches(predecessors.begin(),
+                                       predecessors.end());
 
     // Find the back-edges whose path from the header passes an `llhd.wait`.
     auto throughWait = [&](Block *latch) {

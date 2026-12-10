@@ -919,6 +919,41 @@ hw.module @TwoBackEdges(in %a : i1, out x : i42) {
   hw.output %0 : i42
 }
 
+// CHECK-LABEL: @TwoBackEdgesOfOneBlock
+// NOPROC-LABEL: @TwoBackEdgesOfOneBlock
+hw.module @TwoBackEdgesOfOneBlock(in %a : i1, out x : i42) {
+  %c0_i42 = hw.constant 0 : i42
+  %c1_i42 = hw.constant 1 : i42
+  %c2_i42 = hw.constant 2 : i42
+  %c42_i42 = hw.constant 42 : i42
+  // A block that branches back to the header on both edges of a conditional
+  // branch is one latch of two back-edges, whose values stay apart.
+  // CHECK: llhd.combinational
+  // CHECK-NOT: comb.icmp
+  // CHECK-COUNT-2: comb.add {{.*}}, %c42_i42
+  // CHECK-NOT: comb.icmp
+  // CHECK: llhd.yield
+  // NOPROC: llhd.combinational
+  // NOPROC-NOT: comb.icmp
+  // NOPROC-COUNT-2: comb.add {{.*}}, %c42_i42
+  // NOPROC-NOT: comb.icmp
+  // NOPROC: llhd.yield
+  %0 = llhd.combinational -> i42 {
+    cf.br ^header(%c0_i42, %c0_i42 : i42, i42)
+  ^header(%i: i42, %x: i42):
+    %1 = comb.icmp slt %i, %c2_i42 : i42
+    cf.cond_br %1, ^body, ^exit
+  ^body:
+    %ip = comb.add %i, %c1_i42 : i42
+    %2 = comb.add %x, %c42_i42 : i42
+    %3 = comb.add %x, %c1_i42 : i42
+    cf.cond_br %a, ^header(%ip, %2 : i42, i42), ^header(%ip, %3 : i42, i42)
+  ^exit:
+    llhd.yield %x : i42
+  }
+  hw.output %0 : i42
+}
+
 // CHECK-LABEL: @ProcessLoopAtWait
 hw.module @ProcessLoopAtWait(in %a : i42, out x : i42) {
   %c0_i42 = hw.constant 0 : i42

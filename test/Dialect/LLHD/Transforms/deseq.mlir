@@ -49,6 +49,71 @@ hw.module @ClockPosEdgeExplicitInit(in %clock: i1, in %d: i42) {
   llhd.drv %sig, %value after %time if %enable : i42
 }
 
+// The initializer of an array signal, an aggregate constant whose first
+// element is in the highest bits, and an element of one at a constant index
+// become register presets. An array register with a zero initializer has no
+// preset.
+// CHECK-LABEL: @ClockPosEdgeAggregateInit(
+hw.module @ClockPosEdgeAggregateInit(in %clock: i1, in %d: !hw.array<2xi8>, in %e: i8) {
+  %zero = hw.constant 0 : i8
+  %zeros = hw.aggregate_constant [0 : i8, 0 : i8] : !hw.array<2xi8>
+  %init = hw.aggregate_constant [1 : i8, 2 : i8] : !hw.array<2xi8>
+  %true = hw.constant true
+  %element = hw.array_get %init[%true] : !hw.array<2xi8>, i1
+  %time = llhd.constant_time <0ns, 1d>
+  // CHECK: seq.firreg %d clock {{%.+}} preset 258 {name = "a"} : !hw.array<2xi8>
+  // CHECK: seq.firreg %e clock {{%.+}} preset 1 {name = "b"} : i8
+  // CHECK: seq.firreg %d clock {{%.+}} {name = "z"} : !hw.array<2xi8>
+  %va, %vb, %vz, %en = llhd.process -> !hw.array<2xi8>, i8, !hw.array<2xi8>, i1 {
+    %false = hw.constant false
+    cf.br ^bb1(%zeros, %zero, %zeros, %false : !hw.array<2xi8>, i8, !hw.array<2xi8>, i1)
+  ^bb1(%a: !hw.array<2xi8>, %b: i8, %z: !hw.array<2xi8>, %f: i1):
+    llhd.wait yield (%a, %b, %z, %f : !hw.array<2xi8>, i8, !hw.array<2xi8>, i1), (%clock : i1), ^bb2(%clock : i1)
+  ^bb2(%prev: i1):
+    %notPrev = comb.xor bin %prev, %true : i1
+    %posedge = comb.and bin %notPrev, %clock : i1
+    cf.cond_br %posedge, ^bb1(%d, %e, %d, %true : !hw.array<2xi8>, i8, !hw.array<2xi8>, i1), ^bb1(%zeros, %zero, %zeros, %false : !hw.array<2xi8>, i8, !hw.array<2xi8>, i1)
+  }
+  %sa = llhd.sig name "a" %init : <!hw.array<2xi8>>
+  %sb = llhd.sig name "b" %element : <i8>
+  %sz = llhd.sig name "z" %zeros : <!hw.array<2xi8>>
+  llhd.drv %sa, %va after %time if %en : !hw.array<2xi8>
+  llhd.drv %sb, %vb after %time if %en : i8
+  llhd.drv %sz, %vz after %time if %en : !hw.array<2xi8>
+}
+
+// A register that drives a projection of a signal takes its part of the
+// initializer of the signal, or of a constant drive of the signal.
+// CHECK-LABEL: @ClockPosEdgeProjectionInit(
+hw.module @ClockPosEdgeProjectionInit(in %clock: i1, in %d: i4) {
+  %c0_i3 = hw.constant 0 : i3
+  %c0_i4 = hw.constant 0 : i4
+  %c-91_i8 = hw.constant 0xA5 : i8
+  %c-106_i8 = hw.constant 0x96 : i8
+  %true = hw.constant true
+  %time = llhd.constant_time <0ns, 1d>
+  // CHECK: seq.firreg %d clock {{%.+}} preset 5 {name = "a"} : i4
+  // CHECK: seq.firreg %d clock {{%.+}} preset 6 {name = "b"} : i4
+  // CHECK-NOT: llhd.assign %b, %c-106_i8
+  %va, %vb, %en = llhd.process -> i4, i4, i1 {
+    %false = hw.constant false
+    cf.br ^bb1(%c0_i4, %c0_i4, %false : i4, i4, i1)
+  ^bb1(%a: i4, %b: i4, %f: i1):
+    llhd.wait yield (%a, %b, %f : i4, i4, i1), (%clock : i1), ^bb2(%clock : i1)
+  ^bb2(%prev: i1):
+    %notPrev = comb.xor bin %prev, %true : i1
+    %posedge = comb.and bin %notPrev, %clock : i1
+    cf.cond_br %posedge, ^bb1(%d, %d, %true : i4, i4, i1), ^bb1(%c0_i4, %c0_i4, %false : i4, i4, i1)
+  }
+  %sa = llhd.sig name "a" %c-91_i8 : <i8>
+  %sb = llhd.sig name "b" : <i8>
+  llhd.assign %sb, %c-106_i8 : i8
+  %pa = llhd.sig.extract %sa from %c0_i3 : <i8> -> <i4>
+  %pb = llhd.sig.extract %sb from %c0_i3 : <i8> -> <i4>
+  llhd.drv %pa, %va after %time if %en : i4
+  llhd.drv %pb, %vb after %time if %en : i4
+}
+
 // CHECK-LABEL: @ClockNegEdge(
 hw.module @ClockNegEdge(in %clock: i1, in %d: i42) {
   %c0_i42 = hw.constant 0 : i42

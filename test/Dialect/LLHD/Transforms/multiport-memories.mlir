@@ -44,3 +44,44 @@ hw.module @WholeRead(in %clk : !seq.clock, in %e : i1, in %a : i2, in %d : i8, o
   llhd.assign %m, %m1 : !hw.array<4xi8>
   hw.output %p : !hw.array<4xi8>
 }
+
+// CHECK-LABEL: @InitialValue(
+hw.module @InitialValue(in %clka : !seq.clock, in %clkb : !seq.clock, in %ea : i1, in %eb : i1, in %aa : i2, in %ab : i2, in %da : i8, in %db : i8, out qa : i8) {
+  // An array signal with an initial value other than zero stays a signal.
+  // CHECK-NOT: seq.firmem
+  // CHECK: %m = llhd.sig
+  %init = hw.aggregate_constant [1 : i8, 2 : i8, 3 : i8, 4 : i8] : !hw.array<4xi8>
+  %m = llhd.sig name "m" %init : <!hw.array<4xi8>>
+  %p = llhd.prb %m : !hw.array<4xi8>
+  %ra = hw.array_get %p[%aa] : !hw.array<4xi8>, i2
+  %wa = hw.array_inject %p[%aa], %da : !hw.array<4xi8>, i2
+  %na = comb.mux bin %ea, %wa, %ma : !hw.array<4xi8>
+  %ma = seq.firreg %na clock %clka : !hw.array<4xi8>
+  llhd.assign %m, %ma : !hw.array<4xi8>
+  %wb = hw.array_inject %p[%ab], %db : !hw.array<4xi8>, i2
+  %nb = comb.mux bin %eb, %wb, %mb : !hw.array<4xi8>
+  %mb = seq.firreg %nb clock %clkb : !hw.array<4xi8>
+  llhd.assign %m, %mb : !hw.array<4xi8>
+  hw.output %ra : i8
+}
+
+// CHECK-LABEL: @ZeroInitialValue(
+hw.module @ZeroInitialValue(in %clka : !seq.clock, in %clkb : !seq.clock, in %ea : i1, in %eb : i1, in %aa : i2, in %ab : i2, in %da : i8, in %db : i8, out qa : i8) {
+  // An array signal with the initial value zero becomes a memory.
+  // CHECK-NOT: llhd.sig
+  // CHECK: %m = seq.firmem
+  %c0 = hw.constant 0 : i32
+  %init = hw.bitcast %c0 : (i32) -> !hw.array<4xi8>
+  %m = llhd.sig name "m" %init : <!hw.array<4xi8>>
+  %p = llhd.prb %m : !hw.array<4xi8>
+  %ra = hw.array_get %p[%aa] : !hw.array<4xi8>, i2
+  %wa = hw.array_inject %p[%aa], %da : !hw.array<4xi8>, i2
+  %na = comb.mux bin %ea, %wa, %ma : !hw.array<4xi8>
+  %ma = seq.firreg %na clock %clka : !hw.array<4xi8>
+  llhd.assign %m, %ma : !hw.array<4xi8>
+  %wb = hw.array_inject %p[%ab], %db : !hw.array<4xi8>, i2
+  %nb = comb.mux bin %eb, %wb, %mb : !hw.array<4xi8>
+  %mb = seq.firreg %nb clock %clkb : !hw.array<4xi8>
+  llhd.assign %m, %mb : !hw.array<4xi8>
+  hw.output %ra : i8
+}

@@ -1855,6 +1855,19 @@ Context::convertModuleBody(const slang::ast::InstanceBodySymbol *module) {
 
     // Collect output port values to be returned in the terminator.
     if (port.ast.direction == slang::ast::ArgumentDirection::Out) {
+      // Slang keeps the initializer of an output variable port on the port.
+      if (const auto *init = port.ast.getInitializer()) {
+        auto varOp = value.getDefiningOp<moore::VariableOp>();
+        if (varOp && !varOp.getInitial()) {
+          OpBuilder::InsertionGuard guard(builder);
+          builder.setInsertionPoint(varOp);
+          auto initial = convertRvalueExpression(
+              *init, cast<moore::RefType>(varOp.getType()).getNestedType());
+          if (!initial)
+            return failure();
+          varOp.getInitialMutable().assign(initial);
+        }
+      }
       if (isa<moore::WrapperType>(value.getType()))
         value = moore::ReadOp::create(builder, value.getLoc(), value);
       outputs[*port.outputIdx] = value;

@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "DeseqUtils.h"
+#include "ProjectionUtils.h"
 #include "circt/Dialect/Comb/CombOps.h"
 #include "circt/Dialect/HW/HWOps.h"
 #include "circt/Dialect/HW/HWTypeInterfaces.h"
@@ -1359,6 +1360,59 @@ Value Deseq::materializeProjection(OpBuilder &builder, Location loc,
   return value;
 }
 
+/// Returns the bits of `value` if it is a constant, an array or struct of
+/// constants, a bitcast of one, an element of one at a constant index or a
+/// field of one.
+static std::optional<APInt> getConstantBits(Value value) {
+  Attribute attr;
+  if (matchPattern(value, m_Constant(&attr))) {
+    if (auto intAttr = dyn_cast<IntegerAttr>(attr))
+      return intAttr.getValue();
+    APInt bits;
+    auto arrayAttr = dyn_cast<ArrayAttr>(attr);
+    if (!arrayAttr ||
+        failed(hw::aggregateAttrToAPInt(value.getType(), arrayAttr, bits)))
+      return std::nullopt;
+    return bits;
+  }
+  auto *op = value.getDefiningOp();
+  if (!op)
+    return std::nullopt;
+  if (isa<hw::ArrayCreateOp, hw::StructCreateOp>(op)) {
+    APInt bits(0, 0, false);
+    for (auto operand : op->getOperands()) {
+      auto operandBits = getConstantBits(operand);
+      if (!operandBits)
+        return std::nullopt;
+      bits = bits.concat(*operandBits);
+    }
+    return bits;
+  }
+  if (auto bitcast = dyn_cast<hw::BitcastOp>(op))
+    return getConstantBits(bitcast.getInput());
+  if (auto get = dyn_cast<hw::ArrayGetOp>(op)) {
+    auto bits = getConstantBits(get.getInput());
+    APInt index;
+    if (!bits || !matchPattern(get.getIndex(), m_ConstantInt(&index)))
+      return std::nullopt;
+    auto width = hw::getBitWidth(get.getType());
+    return bits->extractBits(width, index.getZExtValue() * width);
+  }
+  if (auto extract = dyn_cast<hw::StructExtractOp>(op)) {
+    auto bits = getConstantBits(extract.getInput());
+    if (!bits)
+      return std::nullopt;
+    auto elements =
+        hw::type_cast<hw::StructType>(extract.getInput().getType())
+            .getElements();
+    unsigned offset = 0;
+    for (auto &element : elements.drop_front(extract.getFieldIndex() + 1))
+      offset += hw::getBitWidth(element.type);
+    return bits->extractBits(hw::getBitWidth(extract.getType()), offset);
+  }
+  return std::nullopt;
+}
+
 /// Attempt to find and set an preset (initializer) value for the newly created
 /// register. This needs to be a constant value that is either used to
 /// initialize the signal itself, or is unconditionally driven to the signal
@@ -1368,7 +1422,8 @@ Value Deseq::materializeProjection(OpBuilder &builder, Location loc,
 /// a non-constant value would be inferred from a signal initializer.
 static LogicalResult inferRegisterPreset(seq::FirRegOp regOp,
                                          DriveInfo &drive) {
-  auto sigOp = drive.op.getDriven().getDefiningOp<SignalOp>();
+  auto [rootOp, range] = getRootSignalAndRange(drive.op.getDriven());
+  auto sigOp = dyn_cast_or_null<SignalOp>(rootOp);
   SmallVector<std::pair<DriveLikeOp, IntegerAttr>> constantDrives;
 
   // Check if a drive happens at the same time as the register drive. Immediate
@@ -1385,6 +1440,24 @@ static LogicalResult inferRegisterPreset(seq::FirRegOp regOp,
            matchPattern(otherDrive.getTime(), m_Constant(&timeCst)) &&
            timeCst == driveTimeAttr;
   };
+
+  // An unconditional concurrent constant drive of the root signal of a
+  // projection is the initial value of the root signal.
+  if (sigOp && sigOp.getResult() != drive.op.getDriven()) {
+    SmallVector<DriveLikeOp> rootDrives;
+    for (auto &use : sigOp.getResult().getUses()) {
+      auto driveUser = dyn_cast<DriveLikeOp>(use.getOwner());
+      if (driveUser && use == driveUser.getDrivenMutable()[0] &&
+          driveUser->getBlock() == drive.op->getBlock() &&
+          !driveUser.getEnable() && isConcurrent(driveUser) &&
+          getConstantBits(driveUser.getValue()))
+        rootDrives.push_back(driveUser);
+    }
+    if (rootDrives.size() == 1) {
+      sigOp.getInitMutable().assign(rootDrives.front().getValue());
+      rootDrives.front()->erase();
+    }
+  }
 
   // Find other unconditional concurrent constant drivers on the signal.
   for (auto &use : drive.op.getDriven().getUses()) {
@@ -1422,9 +1495,19 @@ static LogicalResult inferRegisterPreset(seq::FirRegOp regOp,
     // An integer register preset can only represent a constant initializer.
     // Keep dynamic scalar initializers from silently becoming unconstrained
     // register state.
-    if (!matchPattern(sigOp.getInit(), m_Constant(&preset)))
+    auto bits = getConstantBits(sigOp.getInit());
+    if (!bits)
       return sigOp->emitError("cannot lower a nonconstant signal initializer "
                               "to a register preset");
+    // A projection of the signal takes its part of the initializer.
+    auto *part = range ? std::get_if<ConstProjectionRange>(&*range) : nullptr;
+    if (!part)
+      return success();
+    bits = bits->extractBits(part->width, part->offset);
+    // Aggregate registers only take a preset other than zero.
+    if (isa<IntegerType>(regOp.getType()) || !bits->isZero())
+      preset = IntegerAttr::get(
+          IntegerType::get(regOp.getContext(), bits->getBitWidth()), *bits);
   }
 
   if (preset)
@@ -1599,7 +1682,7 @@ LogicalResult Deseq::implementRegister(DriveInfo &drive) {
   }
 
   // Attempt to merge an initial value into the register op
-  if (isa<IntegerType>(reg.getType()))
+  if (hw::getBitWidth(reg.getType()) > 0)
     if (failed(inferRegisterPreset(reg, drive)))
       return failure();
 

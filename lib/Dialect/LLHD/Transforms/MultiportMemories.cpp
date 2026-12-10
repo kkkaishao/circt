@@ -49,6 +49,22 @@ struct Memory {
 };
 } // namespace
 
+/// Returns whether `value` is a constant zero, an aggregate constant of zeros
+/// or a bitcast of one.
+static bool isZero(Value value) {
+  if (auto bitcast = value.getDefiningOp<hw::BitcastOp>())
+    return isZero(bitcast.getInput());
+  if (auto constant = value.getDefiningOp<hw::ConstantOp>())
+    return constant.getValue().isZero();
+  if (auto constant = value.getDefiningOp<hw::AggregateConstantOp>()) {
+    APInt bits;
+    return succeeded(hw::aggregateAttrToAPInt(constant.getType(),
+                                              constant.getFields(), bits)) &&
+           bits.isZero();
+  }
+  return false;
+}
+
 static std::optional<WritePort> matchWritePort(DriveLikeOp drive) {
   if (drive.getEnable())
     return std::nullopt;
@@ -74,7 +90,8 @@ static std::optional<WritePort> matchWritePort(DriveLikeOp drive) {
 static std::optional<Memory> matchMemory(SignalOp signal) {
   auto type = dyn_cast<hw::ArrayType>(signal.getType().getNestedType());
   if (!type || type.getNumElements() < 2 ||
-      !isa<IntegerType>(type.getElementType()))
+      !isa<IntegerType>(type.getElementType()) ||
+      (signal.getInit() && !isZero(signal.getInit())))
     return std::nullopt;
   Memory memory{signal, {}, {}, {}};
   for (auto *user : signal->getUsers()) {

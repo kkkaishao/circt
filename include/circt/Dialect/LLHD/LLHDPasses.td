@@ -165,8 +165,9 @@ def MultiportMemoriesPass : Pass<"llhd-multiport-memories",
                                  "hw::HWModuleOp"> {
   let summary = "Lower array signals written by several registers to memories";
   let description = [{
-    Lower an `llhd.sig` of an array of integers to a `seq.firmem` with a write
-    port per drive, if it has several drives, each an unconditional drive of a
+    Lower an `llhd.sig` of an array of integers without an initial value
+    other than zero to a `seq.firmem` with a write port per drive, if it has
+    several drives, each an unconditional drive of a
     `seq.firreg` without reset, whose next value is
     `comb.mux %en, (hw.array_inject %p[%addr], %data), %reg` with `%p` a probe
     of the signal. These are the always blocks that write one element of a

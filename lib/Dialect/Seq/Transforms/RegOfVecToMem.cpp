@@ -85,8 +85,10 @@ bool RegOfVecToMemPass::analyzeMemoryPattern(FirRegOp reg,
                                              MemoryPattern &pattern) {
   LLVM_DEBUG(llvm::dbgs() << "Analyzing register: " << reg << "\n");
 
-  // Check if register has array type
-  if (!isArrayType(reg.getType()))
+  // Check if register has array type, and no reset or preset that a memory
+  // would drop
+  if (!isArrayType(reg.getType()) || reg.hasReset() ||
+      (reg.getPresetAttr() && !reg.getPresetAttr().getValue().isZero()))
     return false;
 
   ArrayGetOp readAccess;

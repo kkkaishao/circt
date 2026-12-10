@@ -96,3 +96,27 @@ hw.module @shared_reg_test(in %clk: i1, in %addr: i2, in %data: i8, in %we: i1, 
   // Register used elsewhere - should prevent transformation
   hw.output %mem, %read : !hw.array<4xi8>, i8
 }
+
+// A register with a preset other than zero or with a reset stays a register.
+// CHECK-LABEL: hw.module @preset_reset_mem
+// CHECK-NOT: seq.firmem
+// CHECK: %pm = seq.firreg {{.*}} preset 258 : !hw.array<2xi8>
+// CHECK: %rm = seq.firreg {{.*}} reset async %rst, {{.*}} : !hw.array<2xi8>
+// CHECK: seq.firmem 0, 1, undefined, undefined : <2 x 8, mask 1>
+hw.module @preset_reset_mem(in %clk : i1, in %rst : i1, in %addr : i1, in %data : i8, in %we : i1, out p : i8, out r : i8, out z : i8) {
+    %clock = seq.to_clock %clk
+    %zeros = hw.aggregate_constant [0 : i8, 0 : i8] : !hw.array<2xi8>
+    %pread = hw.array_get %pm[%addr] : !hw.array<2xi8>, i1
+    %pwrite = hw.array_inject %pm[%addr], %data : !hw.array<2xi8>, i1
+    %pnext = comb.mux %we, %pwrite, %pm : !hw.array<2xi8>
+    %pm = seq.firreg %pnext clock %clock preset 258 : !hw.array<2xi8>
+    %rread = hw.array_get %rm[%addr] : !hw.array<2xi8>, i1
+    %rwrite = hw.array_inject %rm[%addr], %data : !hw.array<2xi8>, i1
+    %rnext = comb.mux %we, %rwrite, %rm : !hw.array<2xi8>
+    %rm = seq.firreg %rnext clock %clock reset async %rst, %zeros : !hw.array<2xi8>
+    %zread = hw.array_get %zm[%addr] : !hw.array<2xi8>, i1
+    %zwrite = hw.array_inject %zm[%addr], %data : !hw.array<2xi8>, i1
+    %znext = comb.mux %we, %zwrite, %zm : !hw.array<2xi8>
+    %zm = seq.firreg %znext clock %clock preset 0 : !hw.array<2xi8>
+    hw.output %pread, %rread, %zread : i8, i8, i8
+}

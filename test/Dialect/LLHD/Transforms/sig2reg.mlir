@@ -105,14 +105,27 @@ hw.module @PromoteNonConstantDriveDelay(in %b : i42, out o : i42) {
   hw.output %p : i42
 }
 
-// CHECK-LABEL: hw.module @SkipUndrivenWithoutInit
-hw.module @SkipUndrivenWithoutInit(out o : i42) {
-  // CHECK: [[SIG:%.+]] = llhd.sig :
+// CHECK-LABEL: hw.module @PromoteUndrivenWithoutInit
+hw.module @PromoteUndrivenWithoutInit(out o : i42) {
+  // CHECK-NOT: llhd.
+  // CHECK: [[ZERO:%.+]] = hw.constant 0 : i42
+  // CHECK-NOT: llhd.
   %x = llhd.sig : <i42>
-  // CHECK: [[PRB:%.+]] = llhd.prb [[SIG]]
   %p = llhd.prb %x : i42
-  // CHECK: hw.output [[PRB]]
+  // CHECK: hw.output [[ZERO]]
   hw.output %p : i42
+}
+
+// CHECK-LABEL: hw.module @PromoteUndrivenArrayWithoutInit
+hw.module @PromoteUndrivenArrayWithoutInit(out o : !hw.array<2xi8>) {
+  // CHECK-NOT: llhd.
+  // CHECK: [[ZERO:%.+]] = hw.constant 0 : i16
+  // CHECK: [[ARRAY:%.+]] = hw.bitcast [[ZERO]] : (i16) -> !hw.array<2xi8>
+  // CHECK-NOT: llhd.
+  %x = llhd.sig : <!hw.array<2xi8>>
+  %p = llhd.prb %x : !hw.array<2xi8>
+  // CHECK: hw.output [[ARRAY]]
+  hw.output %p : !hw.array<2xi8>
 }
 
 // CHECK-LABEL: hw.module @SkipUndrivenWithNonConstantInit

@@ -146,18 +146,30 @@ void Sig2RegPass::promote(Operation *op) {
       value = DelayOp::create(builder, drive.getLoc(), value, drive.getTime());
     }
   } else {
-    if (signalOp)
-      value = signalOp.getInit();
-    if (!value) {
+    if (!signalOp) {
       LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op
                               << " (undriven with no initializer)\n");
       ++numSkipped;
       return;
     }
-
-    // The signal captures its initial value once. Only a constant initializer
-    // is guaranteed to equal the signal's value at all times.
-    if (!matchPattern(value, m_Constant())) {
+    value = signalOp.getInit();
+    if (!value) {
+      // A signal without drive and initial value reads as zero.
+      auto type = signalOp.getType().getNestedType();
+      auto width = hw::getBitWidth(type);
+      if (width < 0) {
+        LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op
+                                << " (undriven with unknown width)\n");
+        ++numSkipped;
+        return;
+      }
+      OpBuilder builder(op);
+      value = hw::ConstantOp::create(builder, op->getLoc(), APInt(width, 0));
+      if (value.getType() != type)
+        value = hw::BitcastOp::create(builder, op->getLoc(), type, value);
+    } else if (!matchPattern(value, m_Constant())) {
+      // The signal captures its initial value once. Only a constant initializer
+      // is guaranteed to equal the signal's value at all times.
       LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op
                               << " (undriven with non-constant initializer)\n");
       ++numSkipped;

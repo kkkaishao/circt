@@ -1642,7 +1642,8 @@ LogicalResult Deseq::implementRegister(DriveInfo &drive) {
 
   // Try to guess a name for the register.
   StringAttr name;
-  if (auto sigOp = drive.op.getDriven().getDefiningOp<llhd::SignalOp>())
+  if (auto sigOp = dyn_cast_or_null<llhd::SignalOp>(
+          getRootSignal(drive.op.getDriven())))
     name = sigOp.getNameAttr();
   else
     name = builder.getStringAttr("");

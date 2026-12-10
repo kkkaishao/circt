@@ -376,3 +376,36 @@ hw.module @UnionArrayElementWholeDrives(in %u0 : !hw.union<x: i42, y: i1337>, in
 }
 
 func.func private @useSigI42(%arg0: !llhd.ref<i42>)
+
+// CHECK-LABEL: @NestedDefaultValue(
+hw.module @NestedDefaultValue(in %u : i8) {
+  // The undriven parts of a nested signal take their part of the initial value
+  // of the root signal.
+  // CHECK-DAG: [[INIT:%.+]] = hw.aggregate_constant
+  // CHECK-DAG: %s = llhd.sig [[INIT]]
+  // CHECK-DAG: [[HI:%.+]] = hw.struct_extract [[INIT]]["hi"]
+  // CHECK-DAG: [[LO:%.+]] = hw.struct_extract [[INIT]]["lo"]
+  // CHECK-DAG: [[X:%.+]] = hw.struct_extract [[HI]]["x"]
+  // CHECK-DAG: [[NEWHI:%.+]] = hw.struct_create ([[X]], %u)
+  // CHECK-DAG: [[NEW:%.+]] = hw.struct_create ([[LO]], [[NEWHI]])
+  // CHECK-DAG: llhd.assign %s, [[NEW]]
+  %init = hw.aggregate_constant [[1 : i8, 2 : i8], [3 : i8, 4 : i8]] : !hw.struct<lo: !hw.struct<x: i8, y: i8>, hi: !hw.struct<x: i8, y: i8>>
+  %s = llhd.sig %init : <!hw.struct<lo: !hw.struct<x: i8, y: i8>, hi: !hw.struct<x: i8, y: i8>>>
+  %hi = llhd.sig.struct_extract %s["hi"] : <!hw.struct<lo: !hw.struct<x: i8, y: i8>, hi: !hw.struct<x: i8, y: i8>>>
+  %y = llhd.sig.struct_extract %hi["y"] : <!hw.struct<x: i8, y: i8>>
+  llhd.assign %y, %u : i8
+}
+
+// CHECK-LABEL: @NoInitialValue(
+hw.module @NoInitialValue(in %u : i4) {
+  %c0_i3 = hw.constant 0 : i3
+  // The undriven parts of a signal without initial value are zero.
+  // CHECK-DAG: %v = llhd.sig : <i8>
+  // CHECK-DAG: [[ZERO:%.+]] = hw.constant 0 : i8
+  // CHECK-DAG: [[HI:%.+]] = comb.extract [[ZERO]] from 4
+  // CHECK-DAG: [[NEW:%.+]] = comb.concat [[HI]], %u
+  // CHECK-DAG: llhd.assign %v, [[NEW]]
+  %v = llhd.sig : <i8>
+  %lo = llhd.sig.extract %v from %c0_i3 : <i8> -> <i4>
+  llhd.assign %lo, %u : i4
+}

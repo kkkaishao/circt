@@ -36,7 +36,8 @@ def Sig2RegPass : Pass<"llhd-sig2reg", "hw::HWModuleOp"> {
   let summary = "Promote LLHD signals and nets to SSA values.";
   let description = [{
     Replace probes of singly-driven signals and nets (with appropriate net
-    kinds) with the driven value, and remove unprobed signals and nets.
+    kinds) with the driven value, and remove unprobed signals and nets. Probes
+    of a signal without drive and initial value read zero.
 
     This pass assumes that CombineDrives has already done the heavy lifting of
     combining multiple partial drives into single whole-signal drives.

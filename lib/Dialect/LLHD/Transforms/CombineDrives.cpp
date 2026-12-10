@@ -146,6 +146,7 @@ struct ModuleContext {
   void aggregateDrives(Signal &signal);
   void addDefaultDriveSlices(Signal &signal,
                              SmallVectorImpl<DriveSlice> &slices);
+  Value materializeDefault(Signal &signal, ImplicitLocOpBuilder &builder);
   void aggregateDriveSlices(Signal &signal, Value driveDelay, Value driveEnable,
                             ArrayRef<DriveSlice> slices);
 
@@ -455,19 +456,14 @@ void ModuleContext::addDefaultDriveSlices(Signal &signal,
   // bitcasts or other aggregate creation ops to build up the constant. We
   // currently never create non-constant signal values, so this is fine for now.
   // We'll want to revisit this at a later point, though.
-  //
-  // This currently does not work for nested signals. To support those, we
-  // potentially have to walk up our parent signals to find an actual `llhd.sig`
-  // op, and then descend back down, extracting subfields.
-  auto signalOp = signal.value.getDefiningOp<SignalOp>();
-  if (!signalOp || !signalOp.getInit())
-    return;
-  auto defaultValue = signalOp.getInit();
-
-  // Create drives with the default value for the gaps we've filled in.
   ImplicitLocOpBuilder builder(signal.value.getLoc(),
                                signal.value.getContext());
   builder.setInsertionPointAfterValue(signal.value);
+  auto defaultValue = materializeDefault(signal, builder);
+  if (!defaultValue)
+    return;
+
+  // Create drives with the default value for the gaps we've filled in.
 
   for (auto &slice : gapSlices) {
     LLVM_DEBUG(llvm::dbgs()
@@ -515,6 +511,52 @@ void ModuleContext::addDefaultDriveSlices(Signal &signal,
   // will then form a consecutive non-overlapping assignment to the entire
   // signal.
   slices.append(gapSlices.begin(), gapSlices.end());
+}
+
+/// Materialize the default value of a signal. This is the initial value of the
+/// `llhd.sig` op, of which a subsignal takes its field or element, or zero if
+/// the `llhd.sig` op has no initial value. Returns null if the root of the
+/// signal is not an `llhd.sig` op.
+Value ModuleContext::materializeDefault(Signal &signal,
+                                        ImplicitLocOpBuilder &builder) {
+  auto *root = &signal;
+  while (root->parent)
+    root = root->parent;
+  auto signalOp = root->value.getDefiningOp<SignalOp>();
+  if (!signalOp)
+    return {};
+
+  if (!signalOp.getInit()) {
+    auto type = cast<RefType>(signal.value.getType()).getNestedType();
+    auto width = hw::getBitWidth(type);
+    if (width < 0)
+      return {};
+    Value zero = hw::ConstantOp::create(builder, APInt(width, 0));
+    if (zero.getType() != type)
+      zero = hw::BitcastOp::create(builder, type, zero);
+    return zero;
+  }
+
+  if (!signal.parent)
+    return signalOp.getInit();
+  auto parent = materializeDefault(*signal.parent, builder);
+  if (!parent)
+    return {};
+  auto index = signal.indexInParent;
+  return TypeSwitch<Type, Value>(parent.getType())
+      .Case<hw::StructType>([&](auto type) -> Value {
+        return hw::StructExtractOp::create(builder, parent,
+                                           type.getElements()[index]);
+      })
+      .Case<hw::UnionType>([&](auto) -> Value {
+        return hw::UnionExtractOp::create(builder, parent, index);
+      })
+      .Case<hw::ArrayType>([&](auto type) -> Value {
+        auto indexValue = hw::ConstantOp::create(
+            builder, APInt(llvm::Log2_64_Ceil(type.getNumElements()), index));
+        return hw::ArrayGetOp::create(builder, parent, indexValue);
+      })
+      .Default([](auto) -> Value { return {}; });
 }
 
 /// Combine multiple drive slices into a single drive of the aggregate value.

@@ -850,3 +850,62 @@ hw.module @LoopWithNegativeBound() {
     llhd.yield
   }
 }
+
+// CHECK-LABEL: @ProcessLoop
+hw.module @ProcessLoop(in %clk : i1, out x : i42) {
+  %c0_i42 = hw.constant 0 : i42
+  %c1_i42 = hw.constant 1 : i42
+  %c2_i42 = hw.constant 2 : i42
+  %c42_i42 = hw.constant 42 : i42
+  // A loop after the wait of a process is unrolled, and the process is
+  // simplified.
+  // CHECK: llhd.process
+  // CHECK-NOT: comb.icmp
+  // CHECK: llhd.wait
+  // CHECK-NEXT: ^{{.+}}:
+  // CHECK-NEXT: [[X:%.+]] = comb.add %{{.+}}, %c84_i42
+  // CHECK-NEXT: cf.br ^{{.+}}([[X]] : i42)
+  %0 = llhd.process -> i42 {
+    cf.br ^wait(%c0_i42 : i42)
+  ^wait(%x0: i42):
+    llhd.wait yield (%x0 : i42), (%clk : i1), ^start
+  ^start:
+    cf.br ^header(%c0_i42, %x0 : i42, i42)
+  ^header(%i: i42, %x: i42):
+    %1 = comb.icmp slt %i, %c2_i42 : i42
+    cf.cond_br %1, ^body, ^wait(%x : i42)
+  ^body:
+    %2 = comb.add %x, %c42_i42 : i42
+    %ip = comb.add %i, %c1_i42 : i42
+    cf.br ^header(%ip, %2 : i42, i42)
+  }
+  hw.output %0 : i42
+}
+
+// CHECK-LABEL: @TwoBackEdges
+hw.module @TwoBackEdges(in %a : i1, out x : i42) {
+  %c0_i42 = hw.constant 0 : i42
+  %c1_i42 = hw.constant 1 : i42
+  %c2_i42 = hw.constant 2 : i42
+  %c42_i42 = hw.constant 42 : i42
+  // A loop whose body branches back to the header twice gets a single latch
+  // and is unrolled.
+  // CHECK: llhd.combinational
+  // CHECK-NOT: comb.icmp
+  // CHECK: llhd.yield
+  %0 = llhd.combinational -> i42 {
+    cf.br ^header(%c0_i42, %c0_i42 : i42, i42)
+  ^header(%i: i42, %x: i42):
+    %1 = comb.icmp slt %i, %c2_i42 : i42
+    cf.cond_br %1, ^body, ^exit
+  ^body:
+    %ip = comb.add %i, %c1_i42 : i42
+    cf.cond_br %a, ^add, ^header(%ip, %x : i42, i42)
+  ^add:
+    %2 = comb.add %x, %c42_i42 : i42
+    cf.br ^header(%ip, %2 : i42, i42)
+  ^exit:
+    llhd.yield %x : i42
+  }
+  hw.output %0 : i42
+}

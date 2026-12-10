@@ -135,9 +135,11 @@ def RemoveControlFlowPass : Pass<"llhd-remove-control-flow", "hw::HWModuleOp"> {
 def UnrollLoopsPass : Pass<"llhd-unroll-loops", "hw::HWModuleOp"> {
   let summary = "Unroll control flow loops with static bounds";
   let description = [{
-    Unroll loops in `llhd.combinational` operations by replicating the loop body
-    and replacing induction variables with constants. The loop bounds must be
-    known at compile time.
+    Unroll loops in `llhd.combinational` and `llhd.process` operations by
+    replicating the loop body and replacing induction variables with constants.
+    The loop bounds must be known at compile time. A loop whose body branches
+    back to its header from several blocks first gets a single latch block. A
+    process whose loops were unrolled is canonicalized.
   }];
 }
 

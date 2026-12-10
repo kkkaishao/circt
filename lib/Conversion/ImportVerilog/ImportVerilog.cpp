@@ -545,6 +545,13 @@ void circt::populateLlhdToCorePipeline(
   modulePM.addPass(llhd::createHoistSignalsPass());
   modulePM.addPass(llhd::createHoistNetsPass());
   modulePM.addPass(mlir::createCSEPass());
+  // Unroll the loops of processes and promote the signals that the unrolled
+  // loops access at constant indices.
+  modulePM.addPass(llhd::createUnrollLoopsPass());
+  modulePM.addPass(llhd::createMem2RegPass());
+  modulePM.addPass(llhd::createHoistSignalsPass());
+  modulePM.addPass(llhd::createHoistNetsPass());
+  modulePM.addPass(mlir::createCSEPass());
   modulePM.addPass(llhd::createDeseqPass());
   modulePM.addPass(llhd::createLowerProcessesPass());
   modulePM.addPass(mlir::createCSEPass());

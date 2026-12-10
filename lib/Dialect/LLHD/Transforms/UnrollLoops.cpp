@@ -17,6 +17,9 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Rewrite/FrozenRewritePatternSet.h"
+#include "mlir/Transforms/CSE.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Support/Debug.h"
 
@@ -602,35 +605,144 @@ void Loop::unroll(CFGLoopInfo &cfgLoopInfo) {
 namespace {
 struct UnrollLoopsPass
     : public llhd::impl::UnrollLoopsPassBase<UnrollLoopsPass> {
+  LogicalResult initialize(MLIRContext *context) override;
   void runOnOperation() override;
-  void runOnOperation(CombinationalOp op);
-  bool unrollLoops(CombinationalOp op);
+  void runOnRegion(Operation *op, Region &body);
+  bool mergeLatches(Operation *op, Region &body);
+  bool unrollLoops(Operation *op, Region &body);
+
+  FrozenRewritePatternSet canonicalization;
 };
 } // namespace
 
-void UnrollLoopsPass::runOnOperation() {
-  for (auto op : getOperation().getOps<CombinationalOp>())
-    runOnOperation(op);
+LogicalResult UnrollLoopsPass::initialize(MLIRContext *context) {
+  RewritePatternSet patterns(context);
+  for (auto *dialect : context->getLoadedDialects())
+    dialect->getCanonicalizationPatterns(patterns);
+  for (auto op : context->getRegisteredOperations())
+    op.getCanonicalizationPatterns(patterns, context);
+  canonicalization = FrozenRewritePatternSet(std::move(patterns));
+  return success();
 }
 
-void UnrollLoopsPass::runOnOperation(CombinationalOp op) {
+void UnrollLoopsPass::runOnOperation() {
+  for (auto &op : getOperation().getOps()) {
+    if (auto comb = dyn_cast<CombinationalOp>(op))
+      runOnRegion(comb, comb.getBody());
+    else if (auto process = dyn_cast<ProcessOp>(op))
+      runOnRegion(process, process.getBody());
+  }
+}
+
+void UnrollLoopsPass::runOnRegion(Operation *op, Region &body) {
   // Unrolling a loop may open up opportunities to unroll its nested loops.
   // Iterate until all possible loops are unrolled or the limit is reached.
-  for (unsigned i = 0; i < 16; ++i)
-    if (!unrollLoops(op))
+  bool unrolled = false;
+  for (unsigned i = 0; i < 16; ++i) {
+    for (unsigned j = 0; j < 1024 && mergeLatches(op, body); ++j)
+      ;
+    unsigned blocks = body.getBlocks().size();
+    bool retry = unrollLoops(op, body);
+    unrolled |= retry || body.getBlocks().size() != blocks;
+    if (!retry)
       break;
+  }
+
+  // Simplify a process whose loops were unrolled, such that the signals that
+  // the unrolled loops access at constant indices can be promoted.
+  if (!unrolled || !isa<ProcessOp>(op))
+    return;
+  (void)applyPatternsGreedily(op, canonicalization);
+  IRRewriter rewriter(op->getContext());
+  DominanceInfo domInfo(op);
+  eliminateCommonSubExpressions(rewriter, domInfo, op);
 }
 
-bool UnrollLoopsPass::unrollLoops(CombinationalOp op) {
+/// Give every loop with several back-edges to its header a single latch block
+/// that the back-edges branch to. A header argument that every back-edge sets
+/// to the same value, which dominates the back-edges, is set to that value by
+/// the new latch. The other header arguments become arguments of the latch.
+bool UnrollLoopsPass::mergeLatches(Operation *op, Region &body) {
+  if (body.hasOneBlock())
+    return false;
+  DominanceInfo domInfo(op);
+  CFGLoopInfo cfgLoopInfo(domInfo.getDomTree(&body));
+  bool changed = false;
+  for (auto *cfgLoop : cfgLoopInfo.getLoopsInPreorder()) {
+    if (cfgLoop->getLoopLatch())
+      continue;
+    auto *header = cfgLoop->getHeader();
+    SmallVector<Block *> latches;
+    cfgLoop->getLoopLatches(latches);
+    SmallVector<std::pair<Operation *, unsigned>> edges;
+    for (auto *latch : latches) {
+      auto *terminator = latch->getTerminator();
+      if (!isa<BranchOpInterface>(terminator))
+        return changed;
+      for (auto [index, succ] : llvm::enumerate(terminator->getSuccessors()))
+        if (succ == header)
+          edges.push_back({terminator, index});
+    }
+
+    // Determine the values of the header arguments on the back-edges.
+    auto *merged = new Block();
+    body.getBlocks().insert(std::next(header->getIterator()), merged);
+    SmallVector<Value> headerArgs;
+    SmallVector<bool> forwarded;
+    for (auto arg : header->getArguments()) {
+      Value common;
+      bool same = true;
+      for (auto [terminator, index] : edges) {
+        auto operands =
+            cast<BranchOpInterface>(terminator).getSuccessorOperands(index);
+        Value value = operands[arg.getArgNumber()];
+        if (common && value != common)
+          same = false;
+        common = value;
+      }
+      if (same && llvm::all_of(edges, [&](auto edge) {
+            return domInfo.properlyDominates(common, edge.first);
+          })) {
+        headerArgs.push_back(common);
+        forwarded.push_back(false);
+        continue;
+      }
+      headerArgs.push_back(merged->addArgument(arg.getType(), arg.getLoc()));
+      forwarded.push_back(true);
+    }
+    auto builder = OpBuilder::atBlockEnd(merged);
+    cf::BranchOp::create(builder, header->front().getLoc(), header,
+                         headerArgs);
+
+    // Redirect the back-edges to the new latch.
+    for (auto [terminator, index] : edges) {
+      auto operands =
+          cast<BranchOpInterface>(terminator).getSuccessorOperands(index);
+      SmallVector<Value> kept;
+      for (auto [i, isForwarded] : llvm::enumerate(forwarded))
+        if (isForwarded)
+          kept.push_back(operands[i]);
+      operands.getMutableForwardedOperands().assign(kept);
+      terminator->setSuccessor(merged, index);
+    }
+    changed = true;
+    // The loop info is stale after the change; merge the other loops on the
+    // next call.
+    break;
+  }
+  return changed;
+}
+
+bool UnrollLoopsPass::unrollLoops(Operation *op, Region &body) {
   // There's nothing to do if we only have a single block. MLIR even refuses to
   // compute a dominator tree in that case.
-  if (op.getBody().hasOneBlock())
+  if (body.hasOneBlock())
     return false;
 
   // Find the loops.
-  LLVM_DEBUG(llvm::dbgs() << "Unrolling loops in " << op.getLoc() << "\n");
+  LLVM_DEBUG(llvm::dbgs() << "Unrolling loops in " << op->getLoc() << "\n");
   DominanceInfo domInfo(op);
-  CFGLoopInfo cfgLoopInfo(domInfo.getDomTree(&op.getBody()));
+  CFGLoopInfo cfgLoopInfo(domInfo.getDomTree(&body));
 
   // We only support simple loops where there is a single back-edge to the
   // header, and the latch block has a back-edge to a single header. Create a

@@ -1131,8 +1131,10 @@ bool Deseq::matchDriveClockAndReset(
     DriveInfo &drive, ArrayRef<std::pair<DNFTerm, ValueEntry>> valueTable) {
   // We need two or three entries in the value table to represent a register
   // with reset. A table with two entries means that the clock edge while reset
-  // is inactive has no drive, which is a hold.
-  if (valueTable.size() != 2 && valueTable.size() != 3) {
+  // is inactive has no drive, which is a hold. A table with a single entry for
+  // the clock edge while reset is inactive represents a register that holds its
+  // value while reset is active.
+  if (valueTable.size() < 1 || valueTable.size() > 3) {
     LLVM_DEBUG(llvm::dbgs() << "- Aborting: two trigger value table has "
                             << valueTable.size() << " entries\n");
     return false;
@@ -1164,6 +1166,37 @@ bool Deseq::matchDriveClockAndReset(
     auto clockWhileReset = DNFTerm{clockEdge | resetOn};
     auto clockWithoutEnable = DNFTerm{clockEdge | resetOff};
     auto clockWithEnable = DNFTerm{clockEdge | resetOff | 0b01};
+
+    // A single entry for the clock edge while reset is inactive is a register
+    // without reset value that holds while reset is active.
+    if (valueTable.size() == 1) {
+      if (valueTable[0].first != clockWithoutEnable &&
+          valueTable[0].first != clockWithEnable)
+        continue;
+      drive.reset.reset = triggers[resetIdx].getProjected();
+      drive.reset.activeHigh = !negReset;
+      drive.reset.hold = true;
+      drive.clock.clock = triggers[clockIdx].getProjected();
+      drive.clock.risingEdge = !negClock;
+      drive.clock.value = drive.op.getValue();
+      if (valueTable[0].first == clockWithEnable)
+        drive.clock.enable = drive.op.getEnable();
+      if (!valueTable[0].second.isUnknown())
+        drive.clock.value = valueTable[0].second.value;
+      LLVM_DEBUG({
+        llvm::dbgs() << "  - Matched " << (negClock ? "neg" : "pos")
+                     << "edge clock ";
+        drive.clock.clock.printAsOperand(llvm::dbgs(), OpPrintingFlags());
+        llvm::dbgs() << " -> " << valueTable[0].second;
+        if (drive.clock.enable)
+          llvm::dbgs() << " (with enable)";
+        llvm::dbgs() << "\n  - Matched hold while active-"
+                     << (negReset ? "low" : "high") << " reset ";
+        drive.reset.reset.printAsOperand(llvm::dbgs(), OpPrintingFlags());
+        llvm::dbgs() << "\n";
+      });
+      return true;
+    }
 
     // Find the entries corresponding to the above conditions.
     const auto *resetIt = llvm::find_if(
@@ -1441,6 +1474,7 @@ LogicalResult Deseq::implementRegister(DriveInfo &drive) {
   // Handle the optional reset.
   Value reset;
   Value resetValue;
+  Value resetInactive;
 
   if (drive.reset) {
     reset =
@@ -1458,10 +1492,22 @@ LogicalResult Deseq::implementRegister(DriveInfo &drive) {
       reset = inv;
     }
 
+    // A register that holds while reset is active has no reset value. Instead,
+    // it is only enabled while reset is inactive.
+    if (drive.reset.hold) {
+      auto &inv = materializedInverters[reset];
+      if (!inv) {
+        auto one = hw::ConstantOp::create(builder, loc, builder.getI1Type(), 1);
+        inv = comb::XorOp::create(builder, loc, reset, one);
+      }
+      resetInactive = inv;
+      reset = {};
+    }
+
     // Specialize the process for the reset trigger. If the reset value is
     // trivially available outside the process, use it directly. If it is a
     // constant, move the constant outside the process.
-    if (!resetValue.getParentRegion()->isProperAncestor(&process.getBody())) {
+    if (reset && !resetValue.getParentRegion()->isProperAncestor(&process.getBody())) {
       if (auto *defOp = resetValue.getDefiningOp();
           defOp && defOp->hasTrait<OpTrait::ConstantLike>())
         defOp->moveBefore(process);
@@ -1506,6 +1552,10 @@ LogicalResult Deseq::implementRegister(DriveInfo &drive) {
   value = specializeValue(value, fixedValues);
   if (enable)
     enable = specializeValue(enable, fixedValues);
+  if (resetInactive)
+    enable = enable ? comb::AndOp::create(builder, loc, enable, resetInactive)
+                          .getResult()
+                    : resetInactive;
 
   // Try to guess a name for the register.
   StringAttr name;

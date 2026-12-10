@@ -201,6 +201,42 @@ hw.module @ClockWithEnableAndReset(in %clock: i1, in %reset: i1, in %d: i42, in 
   llhd.drv %3, %1 after %0 if %2 : i42
 }
 
+// A drive on the clock edge while the reset is inactive only holds its value
+// while the reset is active, and becomes a register without reset that is only
+// enabled while the reset is inactive.
+// CHECK-LABEL: @ClockWithEnableHoldDuringReset(
+hw.module @ClockWithEnableHoldDuringReset(in %clock: i1, in %reset: i1, in %d: i42, in %en: i1) {
+  %c0_i42 = hw.constant 0 : i42
+  %0 = llhd.constant_time <0ns, 1d>
+  // CHECK-NOT: llhd.process
+  %1, %2 = llhd.process -> i42, i1 {
+    %true = hw.constant true
+    %false = hw.constant false
+    cf.br ^bb1(%c0_i42, %false : i42, i1)
+  ^bb1(%3: i42, %4: i1):
+    llhd.wait yield (%3, %4 : i42, i1), (%clock, %reset : i1, i1), ^bb2(%clock, %reset : i1, i1)
+  ^bb2(%5: i1, %6: i1):
+    %7 = comb.xor bin %5, %true : i1
+    %8 = comb.and bin %7, %clock : i1  // posedge clock
+    %9 = comb.xor bin %6, %true : i1
+    %10 = comb.and bin %9, %reset : i1  // posedge reset
+    %11 = comb.or bin %8, %10 : i1
+    cf.cond_br %11, ^bb3, ^bb1(%c0_i42, %false : i42, i1)
+  ^bb3:
+    cf.cond_br %reset, ^bb1(%c0_i42, %false : i42, i1), ^bb4
+  ^bb4:
+    cf.cond_br %en, ^bb1(%d, %true : i42, i1), ^bb1(%c0_i42, %false : i42, i1)
+  }
+  %3 = llhd.sig : <i42>
+  // CHECK: [[CLK:%.+]] = seq.to_clock %clock
+  // CHECK: [[NRST:%.+]] = comb.xor %reset, %true
+  // CHECK: [[EN:%.+]] = comb.and {{%.+}}, [[NRST]] : i1
+  // CHECK: [[MUX:%.+]] = comb.mux bin [[EN]], {{%.+}}, [[REG:%.+]] : i42
+  // CHECK: [[REG]] = seq.firreg [[MUX]] clock [[CLK]] : i42
+  // CHECK: llhd.assign {{%.+}}, [[REG]] :
+  llhd.drv %3, %1 after %0 if %2 : i42
+}
+
 // CHECK-LABEL: @ChasePastValuesThroughControlFlow(
 hw.module @ChasePastValuesThroughControlFlow(in %clock: i1, in %d: i42) {
   %c0_i42 = hw.constant 0 : i42

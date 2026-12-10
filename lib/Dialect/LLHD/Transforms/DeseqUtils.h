@@ -227,6 +227,9 @@ struct ResetInfo {
   Value value;
   /// Whether the reset is active when high.
   bool activeHigh;
+  /// Whether the register holds its value while the reset is active, instead
+  /// of being set to `value`.
+  bool hold = false;
 
   /// Check if this reset info is null.
   operator bool() const { return bool(reset); }

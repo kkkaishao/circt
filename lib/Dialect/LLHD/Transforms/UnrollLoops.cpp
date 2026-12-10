@@ -711,15 +711,20 @@ bool UnrollLoopsPass::mergeLatches(Operation *op, Region &body) {
           outerEdges.push_back(&use);
       auto *outer = new Block();
       body.getBlocks().insert(header->getIterator(), outer);
+      auto operandsOf = [](BlockOperand *edge) -> MutableOperandRange {
+        if (auto wait = dyn_cast<WaitOp>(edge->getOwner()))
+          return wait.getDestOperandsMutable();
+        return cast<BranchOpInterface>(edge->getOwner())
+            .getSuccessorOperands(edge->getOperandNumber())
+            .getMutableForwardedOperands();
+      };
       SmallVector<Value> args;
       SmallVector<bool> forwarded;
       for (auto arg : header->getArguments()) {
         Value common;
         bool same = true;
         for (auto *edge : outerEdges) {
-          auto operands = cast<BranchOpInterface>(edge->getOwner())
-                              .getSuccessorOperands(edge->getOperandNumber());
-          Value value = operands[arg.getArgNumber()];
+          Value value = operandsOf(edge)[arg.getArgNumber()].get();
           same &= !common || value == common;
           common = value;
         }
@@ -736,13 +741,12 @@ bool UnrollLoopsPass::mergeLatches(Operation *op, Region &body) {
       auto builder = OpBuilder::atBlockEnd(outer);
       cf::BranchOp::create(builder, header->front().getLoc(), header, args);
       for (auto *edge : outerEdges) {
-        auto operands = cast<BranchOpInterface>(edge->getOwner())
-                            .getSuccessorOperands(edge->getOperandNumber());
+        auto operands = operandsOf(edge);
         SmallVector<Value> kept;
         for (auto [i, isForwarded] : llvm::enumerate(forwarded))
           if (isForwarded)
-            kept.push_back(operands[i]);
-        operands.getMutableForwardedOperands().assign(kept);
+            kept.push_back(operands[i].get());
+        operands.assign(kept);
         edge->set(outer);
       }
       return true;

@@ -350,8 +350,16 @@ static LogicalResult populatePasses(PassManager &pm) {
   populateMooreToCorePipeline(pm);
   if (opts.loweringMode == LoweringMode::OutputIRLLHD)
     return success();
-  if (!opts.llhdPipeline.empty())
+  if (!opts.llhdPipeline.empty()) {
+    if (opts.detectMemories.getNumOccurrences() ||
+        opts.inferClockPorts.getNumOccurrences() ||
+        opts.sroa.getNumOccurrences()) {
+      llvm::errs() << "--detect-memories, --infer-clock-ports and --sroa do "
+                      "not apply with --llhd-pipeline\n";
+      return failure();
+    }
     return parsePassPipeline(opts.llhdPipeline, pm);
+  }
   LlhdToCorePipelineOptions options;
   options.detectMemories = opts.detectMemories;
   options.inferClockPorts = opts.inferClockPorts;

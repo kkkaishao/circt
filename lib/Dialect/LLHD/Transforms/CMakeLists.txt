@@ -10,6 +10,7 @@ add_circt_dialect_library(CIRCTLLHDTransforms
   Mem2Reg.cpp
   MultiportMemories.cpp
   ProjectionUtils.cpp
+  RemoveCombPrints.cpp
   RemoveControlFlow.cpp
   RemoveZeroInitials.cpp
   Sig2Reg.cpp
@@ -24,6 +25,7 @@ add_circt_dialect_library(CIRCTLLHDTransforms
   CIRCTHW
   CIRCTLLHD
   CIRCTSeq
+  CIRCTSim
   MLIRAnalysis
   MLIRArithDialect
   MLIRControlFlowDialect

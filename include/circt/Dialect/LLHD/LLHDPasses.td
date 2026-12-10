@@ -137,6 +137,16 @@ def RemoveControlFlowPass : Pass<"llhd-remove-control-flow", "hw::HWModuleOp"> {
   ];
 }
 
+def RemoveCombPrintsPass : Pass<"llhd-remove-comb-prints", "hw::HWModuleOp"> {
+  let summary = "Remove the prints and stops of combinational blocks";
+  let description = [{
+    Remove the `sim.proc.print`, `sim.terminate` and `sim.pause` ops of the
+    `llhd.combinational` operations, as the `$display`, `$error` and `$fatal`
+    of an `always_comb` block or of an assertion in it. A warning on every
+    module gives the number of combinational blocks whose ops were removed.
+  }];
+}
+
 def UnrollLoopsPass : Pass<"llhd-unroll-loops", "hw::HWModuleOp"> {
   let summary = "Unroll control flow loops with static bounds";
   let description = [{

@@ -552,6 +552,7 @@ void circt::populateLlhdToCorePipeline(
   modulePM.addPass(llhd::createHoistSignalsPass());
   modulePM.addPass(llhd::createHoistNetsPass());
   modulePM.addPass(mlir::createCSEPass());
+  modulePM.addPass(llhd::createMultiportMemoriesPass());
   modulePM.addPass(llhd::createDeseqPass());
   modulePM.addPass(llhd::createLowerProcessesPass());
   modulePM.addPass(mlir::createCSEPass());

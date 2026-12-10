@@ -118,6 +118,10 @@ void InferMemoriesPass::runOnOperation() {
     auto memOp = MemoryOp::create(builder, memType);
     if (tapMemories && !instOp.getInstanceName().empty())
       memOp->setAttr("name", instOp.getInstanceNameAttr());
+    auto defaultAttrNames = instOp.getAttributeNames();
+    for (auto namedAttr : instOp->getAttrs())
+      if (!llvm::is_contained(defaultAttrNames, namedAttr.getName()))
+        memOp->setAttr(namedAttr.getName(), namedAttr.getValue());
 
     unsigned argIdx = 0;
     unsigned resultIdx = 0;

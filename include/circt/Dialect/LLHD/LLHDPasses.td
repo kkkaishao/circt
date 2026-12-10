@@ -139,8 +139,13 @@ def UnrollLoopsPass : Pass<"llhd-unroll-loops", "hw::HWModuleOp"> {
     replicating the loop body and replacing induction variables with constants.
     The loop bounds must be known at compile time. A loop whose body branches
     back to its header from several blocks first gets a single latch block. A
-    process whose loops were unrolled is canonicalized.
+    process whose loops were unrolled is canonicalized. Without `processes`,
+    only `llhd.combinational` operations are unrolled.
   }];
+  let options = [
+    Option<"processes", "processes", "bool", "true",
+           "Unroll the loops of `llhd.process` operations">
+  ];
 }
 
 def RemoveZeroInitialsPass : Pass<"llhd-remove-zero-initials",

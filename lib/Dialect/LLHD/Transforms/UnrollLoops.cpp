@@ -605,6 +605,7 @@ void Loop::unroll(CFGLoopInfo &cfgLoopInfo) {
 namespace {
 struct UnrollLoopsPass
     : public llhd::impl::UnrollLoopsPassBase<UnrollLoopsPass> {
+  using UnrollLoopsPassBase::UnrollLoopsPassBase;
   LogicalResult initialize(MLIRContext *context) override;
   void runOnOperation() override;
   void runOnRegion(Operation *op, Region &body);
@@ -629,7 +630,7 @@ void UnrollLoopsPass::runOnOperation() {
   for (auto &op : getOperation().getOps()) {
     if (auto comb = dyn_cast<CombinationalOp>(op))
       runOnRegion(comb, comb.getBody());
-    else if (auto process = dyn_cast<ProcessOp>(op))
+    else if (auto process = dyn_cast<ProcessOp>(op); process && processes)
       runOnRegion(process, process.getBody());
   }
 }

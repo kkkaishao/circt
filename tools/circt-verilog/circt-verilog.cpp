@@ -27,7 +27,9 @@
 #include "circt/Dialect/Verif/VerifDialect.h"
 #include "circt/Support/Passes.h"
 #include "circt/Support/Version.h"
+#include "circt/Transforms/Passes.h"
 #include "mlir/Bytecode/BytecodeWriter.h"
+#include "mlir/Conversion/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
@@ -40,7 +42,9 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/Pass/PassRegistry.h"
 #include "mlir/Support/FileUtilities.h"
+#include "mlir/Transforms/Passes.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/SourceMgr.h"
@@ -149,6 +153,12 @@ struct CLOptions {
       cl::desc("Interpret `always` with an event list without edges, such as "
                "`always @(a or b)`, as `always_comb`"),
       cl::init(false), cl::cat(cat)};
+
+  cl::opt<std::string> llhdPipeline{
+      "llhd-pipeline",
+      cl::desc("Run this pass pipeline on the module instead of the LLHD to "
+               "core pipeline"),
+      cl::value_desc("pipeline"), cl::init(""), cl::cat(cat)};
 
   cl::opt<bool> detectMemories{
       "detect-memories",
@@ -333,18 +343,21 @@ static bool checkBytecodeOutputToConsole(raw_ostream &os) {
 
 /// Populate the given pass manager with transformations as configured by the
 /// command line options.
-static void populatePasses(PassManager &pm) {
+static LogicalResult populatePasses(PassManager &pm) {
   populateVerilogToMoorePipeline(pm);
   if (opts.loweringMode == LoweringMode::OutputIRMoore)
-    return;
+    return success();
   populateMooreToCorePipeline(pm);
   if (opts.loweringMode == LoweringMode::OutputIRLLHD)
-    return;
+    return success();
+  if (!opts.llhdPipeline.empty())
+    return parsePassPipeline(opts.llhdPipeline, pm);
   LlhdToCorePipelineOptions options;
   options.detectMemories = opts.detectMemories;
   options.inferClockPorts = opts.inferClockPorts;
   options.sroa = opts.sroa;
   populateLlhdToCorePipeline(pm, options);
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -457,8 +470,7 @@ static LogicalResult executeWithSources(MLIRContext *context,
               "circt-verilog"));
     if (failed(applyPassManagerCLOptions(pm)))
       return failure();
-    populatePasses(pm);
-    if (failed(pm.run(module.get())))
+    if (failed(populatePasses(pm)) || failed(pm.run(module.get())))
       return failure();
   }
 
@@ -563,6 +575,14 @@ int main(int argc, char **argv) {
   llhd::registerPasses();
   moore::registerPasses();
   seq::registerPasses();
+  // Register the other passes of the LLHD to core pipeline for
+  // `--llhd-pipeline`.
+  circt::registerMapArithToCombPass();
+  mlir::registerCanonicalizerPass();
+  mlir::registerCSEPass();
+  mlir::registerSCFToControlFlowPass();
+  mlir::registerSROA();
+  mlir::registerSymbolDCEPass();
   registerMLIRContextCLOptions();
   registerPassManagerCLOptions();
   registerDefaultTimingManagerCLOptions();

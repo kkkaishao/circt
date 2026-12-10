@@ -1,4 +1,5 @@
 // RUN: circt-opt --llhd-unroll-loops %s | FileCheck %s
+// RUN: circt-opt --llhd-unroll-loops=processes=false %s | FileCheck %s --check-prefix=NOPROC
 
 func.func private @marker()
 
@@ -852,6 +853,7 @@ hw.module @LoopWithNegativeBound() {
 }
 
 // CHECK-LABEL: @ProcessLoop
+// NOPROC-LABEL: @ProcessLoop(
 hw.module @ProcessLoop(in %clk : i1, out x : i42) {
   %c0_i42 = hw.constant 0 : i42
   %c1_i42 = hw.constant 1 : i42
@@ -865,6 +867,9 @@ hw.module @ProcessLoop(in %clk : i1, out x : i42) {
   // CHECK-NEXT: ^{{.+}}:
   // CHECK-NEXT: [[X:%.+]] = comb.add %{{.+}}, %c84_i42
   // CHECK-NEXT: cf.br ^{{.+}}([[X]] : i42)
+  // Without processes, the loop of the process stays.
+  // NOPROC: llhd.process
+  // NOPROC: comb.icmp slt
   %0 = llhd.process -> i42 {
     cf.br ^wait(%c0_i42 : i42)
   ^wait(%x0: i42):
@@ -883,6 +888,7 @@ hw.module @ProcessLoop(in %clk : i1, out x : i42) {
 }
 
 // CHECK-LABEL: @TwoBackEdges
+// NOPROC-LABEL: @TwoBackEdges
 hw.module @TwoBackEdges(in %a : i1, out x : i42) {
   %c0_i42 = hw.constant 0 : i42
   %c1_i42 = hw.constant 1 : i42
@@ -893,6 +899,9 @@ hw.module @TwoBackEdges(in %a : i1, out x : i42) {
   // CHECK: llhd.combinational
   // CHECK-NOT: comb.icmp
   // CHECK: llhd.yield
+  // NOPROC: llhd.combinational
+  // NOPROC-NOT: comb.icmp
+  // NOPROC: llhd.yield
   %0 = llhd.combinational -> i42 {
     cf.br ^header(%c0_i42, %c0_i42 : i42, i42)
   ^header(%i: i42, %x: i42):

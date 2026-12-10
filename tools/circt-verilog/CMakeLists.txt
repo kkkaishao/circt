@@ -25,7 +25,9 @@ set(libs
   MLIRLLVMIRTransforms
   MLIRParser
   MLIRSCFDialect
+  MLIRSCFToControlFlow
   MLIRSupport
+  MLIRTransforms
   MLIRUBDialect
 )
 

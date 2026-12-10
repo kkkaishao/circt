@@ -72,6 +72,10 @@ def HoistNetsPass : Pass<"llhd-hoist-nets", "hw::HWModuleOp"> {
 
 def LowerProcessesPass : Pass<"llhd-lower-processes", "hw::HWModuleOp"> {
   let summary = "Convert process ops to combinational ops where possible";
+  let options = [
+    Option<"waitFirst", "wait-first", "bool", "false",
+           "Also convert processes that wait before they first run">
+  ];
 }
 
 def DeseqPass : Pass<"llhd-deseq", "hw::HWModuleOp"> {

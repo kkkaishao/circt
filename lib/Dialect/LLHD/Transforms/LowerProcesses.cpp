@@ -31,7 +31,8 @@ using llvm::SmallSetVector;
 
 namespace {
 struct Lowering {
-  Lowering(ProcessOp processOp) : processOp(processOp) {}
+  Lowering(ProcessOp processOp, bool waitFirst)
+      : processOp(processOp), waitFirst(waitFirst) {}
   void lower();
   bool matchControlFlow();
   void markObservedValues();
@@ -39,6 +40,8 @@ struct Lowering {
   bool isObserved(Value value);
 
   ProcessOp processOp;
+  bool waitFirst;
+  bool startsAtWait = false;
   WaitOp waitOp;
   SmallDenseSet<Value> observedValues;
 };
@@ -52,6 +55,14 @@ void Lowering::lower() {
   if (!allOperandsObserved())
     return;
   LLVM_DEBUG(llvm::dbgs() << "Lowering process " << processOp.getLoc() << "\n");
+
+  // A process that waits before it first runs starts at its body instead.
+  if (startsAtWait) {
+    auto &entry = processOp.getBody().front();
+    entry.getTerminator()->erase();
+    auto entryBuilder = OpBuilder::atBlockEnd(&entry);
+    cf::BranchOp::create(entryBuilder, processOp.getLoc(), waitOp.getDest());
+  }
 
   // Replace the process.
   OpBuilder builder(processOp);
@@ -133,7 +144,16 @@ bool Lowering::matchControlFlow() {
   auto &entry = processOp.getBody().front();
   auto [entryMergeBlock, entryMergeArgs] = skipToMergePoint(&entry);
   auto [waitMergeBlock, waitMergeArgs] = skipToMergePoint(waitOp.getDest());
-  if (entryMergeBlock != waitMergeBlock) {
+  startsAtWait = waitFirst && entryMergeBlock == waitOp->getBlock() &&
+                 processOp->getNumResults() != 0 &&
+                 !processOp.getBody()
+                      .walk([&](Operation *op) {
+                        return op == waitOp || isMemoryEffectFree(op)
+                                   ? WalkResult::advance()
+                                   : WalkResult::interrupt();
+                      })
+                      .wasInterrupted();
+  if (entryMergeBlock != waitMergeBlock && !startsAtWait) {
     LLVM_DEBUG(llvm::dbgs()
                << "Skipping process " << processOp.getLoc()
                << ": control from entry and wait does not converge\n");
@@ -155,8 +175,8 @@ bool Lowering::matchControlFlow() {
 
   // Ensure that the entry block and wait op converge with equivalent block
   // arguments.
-  if (!llvm::all_of(llvm::zip(entryMergeArgs, waitMergeArgs),
-                    areValuesEquivalent)) {
+  if (!startsAtWait && !llvm::all_of(llvm::zip(entryMergeArgs, waitMergeArgs),
+                                     areValuesEquivalent)) {
     LLVM_DEBUG(llvm::dbgs() << "Skipping process " << processOp.getLoc()
                             << ": control from entry and wait converges with "
                                "different block arguments\n");
@@ -298,6 +318,7 @@ bool Lowering::isObserved(Value value) {
 namespace {
 struct LowerProcessesPass
     : public llhd::impl::LowerProcessesPassBase<LowerProcessesPass> {
+  using LowerProcessesPassBase::LowerProcessesPassBase;
   void runOnOperation() override;
 };
 } // namespace
@@ -305,5 +326,5 @@ struct LowerProcessesPass
 void LowerProcessesPass::runOnOperation() {
   SmallVector<ProcessOp> processOps(getOperation().getOps<ProcessOp>());
   for (auto processOp : processOps)
-    Lowering(processOp).lower();
+    Lowering(processOp, waitFirst).lower();
 }

@@ -1,4 +1,5 @@
 // RUN: circt-opt --llhd-lower-processes %s | FileCheck %s
+// RUN: circt-opt --llhd-lower-processes=wait-first %s | FileCheck %s --check-prefix=FIRST
 
 func.func private @dummy()
 
@@ -275,5 +276,78 @@ hw.module @DelayedWaitsAreNotCombinational(in %v0: i1, in %v1: i1, in %v2: i1) {
     func.call @dummy() : () -> ()
     // CHECK-NEXT: llhd.wait delay
     llhd.wait delay %0, ^bb1
+  }
+}
+
+// A process that waits before it first runs is not combinational, unless
+// `wait-first` starts it at its body. Its values must all be observed.
+// CHECK-LABEL: @WaitFirst(
+// FIRST-LABEL: @WaitFirst(
+hw.module @WaitFirst(in %a : i8, in %b : i8) {
+  %c0_i8 = hw.constant 0 : i8
+  %false = hw.constant false
+  %true = hw.constant true
+  // CHECK: llhd.process
+  // FIRST-NOT: llhd.process
+  // FIRST: llhd.combinational
+  // FIRST: llhd.yield [[X:%.+]], %true
+  // FIRST: [[X]] = comb.and %a, %b
+  %0:2 = llhd.process -> i8, i1 {
+    cf.br ^wait(%c0_i8, %false : i8, i1)
+  ^wait(%x: i8, %e: i1):
+    llhd.wait yield (%x, %e : i8, i1), (%a, %b : i8, i8), ^body
+  ^body:
+    %1 = comb.and %a, %b : i8
+    cf.br ^wait(%1, %true : i8, i1)
+  }
+}
+
+// CHECK-LABEL: @WaitFirstUnobserved(
+// FIRST-LABEL: @WaitFirstUnobserved(
+hw.module @WaitFirstUnobserved(in %a : i8, in %b : i8) {
+  %c0_i8 = hw.constant 0 : i8
+  %false = hw.constant false
+  %true = hw.constant true
+  // FIRST: llhd.process
+  // FIRST: llhd.wait yield ({{.*}}), (%a : i8)
+  %0:2 = llhd.process -> i8, i1 {
+    cf.br ^wait(%c0_i8, %false : i8, i1)
+  ^wait(%x: i8, %e: i1):
+    llhd.wait yield (%x, %e : i8, i1), (%a : i8), ^body
+  ^body:
+    %1 = comb.and %a, %b : i8
+    cf.br ^wait(%1, %true : i8, i1)
+  }
+}
+
+// CHECK-LABEL: @WaitFirstKeepsState(
+// FIRST-LABEL: @WaitFirstKeepsState(
+hw.module @WaitFirstKeepsState(in %a : i8) {
+  %c0_i8 = hw.constant 0 : i8
+  // A value that crosses the wait is the state of the process.
+  // FIRST: llhd.process
+  %0 = llhd.process -> i8 {
+    cf.br ^wait(%c0_i8 : i8)
+  ^wait(%x: i8):
+    llhd.wait yield (%x : i8), (%a : i8), ^body
+  ^body:
+    %1 = comb.add %x, %a : i8
+    cf.br ^wait(%1 : i8)
+  }
+}
+
+// CHECK-LABEL: @WaitFirstPrints(
+// FIRST-LABEL: @WaitFirstPrints(
+hw.module @WaitFirstPrints(in %a : i8) {
+  %c0_i8 = hw.constant 0 : i8
+  // A process with side effects stays.
+  // FIRST: llhd.process
+  %0 = llhd.process -> i8 {
+    cf.br ^wait(%c0_i8 : i8)
+  ^wait(%x: i8):
+    llhd.wait yield (%x : i8), (%a : i8), ^body
+  ^body:
+    func.call @dummy() : () -> ()
+    cf.br ^wait(%a : i8)
   }
 }

@@ -2052,6 +2052,43 @@ struct FCmpOpConversion : public OpConversionPattern<SourceOp> {
 static std::optional<FVInt> getFourValuedConstant(Value value) {
   if (auto constOp = value.getDefiningOp<ConstantOp>())
     return constOp.getValue();
+  // A concatenation or replication of constants, as the case item
+  // `{{20{1'b?}}, 7'b0110111}`, is a constant with the bits of its operands,
+  // the first operand in the most significant bits.
+  auto join = [](ArrayRef<FVInt> parts) {
+    unsigned width = 0;
+    for (auto &part : parts)
+      width += part.getBitWidth();
+    APInt rawValue(width, 0), rawUnknown(width, 0);
+    unsigned low = width;
+    for (auto &part : parts) {
+      low -= part.getBitWidth();
+      if (part.getBitWidth() == 0)
+        continue;
+      rawValue.insertBits(part.getRawValue(), low);
+      rawUnknown.insertBits(part.getRawUnknown(), low);
+    }
+    return FVInt(std::move(rawValue), std::move(rawUnknown));
+  };
+  if (auto concat = value.getDefiningOp<ConcatOp>()) {
+    SmallVector<FVInt> parts;
+    for (Value operand : concat.getValues()) {
+      auto part = getFourValuedConstant(operand);
+      if (!part)
+        return std::nullopt;
+      parts.push_back(*part);
+    }
+    return join(parts);
+  }
+  if (auto replicate = value.getDefiningOp<ReplicateOp>()) {
+    auto part = getFourValuedConstant(replicate.getValue());
+    if (!part || part->getBitWidth() == 0)
+      return std::nullopt;
+    unsigned count =
+        cast<IntType>(replicate.getType()).getWidth() / part->getBitWidth();
+    SmallVector<FVInt> parts(count, *part);
+    return join(parts);
+  }
   return std::nullopt;
 }
 

@@ -1520,6 +1520,43 @@ Context::convertModuleHeader(const slang::ast::InstanceBodySymbol *module) {
   // Handle the port list.
   auto block = std::make_unique<Block>();
   SmallVector<hw::ModulePort> modulePorts;
+  SmallVector<NamedAttribute> portCombAttrs;
+  SmallVector<Attribute> portObserverAttrs;
+
+  auto recordPortAttrs = [&](const PortSymbol &port, StringAttr portName,
+                             bool isOutput) {
+    bool sawComb = false, sawObs = false;
+    auto inspect = [&](const slang::ast::Symbol &sym) {
+      for (const slang::ast::AttributeSymbol *attr :
+           compilation.getAttributes(sym)) {
+        if (isOutput && attr->name == "rsim_comb" && !sawComb) {
+          sawComb = true;
+          std::string spec;
+          if (const slang::syntax::SyntaxNode *syntax = attr->getSyntax()) {
+            const auto &s = syntax->as<slang::syntax::AttributeSpecSyntax>();
+            if (s.value &&
+                s.value->expr->kind ==
+                    slang::syntax::SyntaxKind::StringLiteralExpression) {
+              StringRef raw =
+                  s.value->expr
+                      ->as<slang::syntax::LiteralExpressionSyntax>()
+                      .literal.rawText();
+              if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"')
+                raw = raw.drop_front().drop_back();
+              spec = raw.str();
+            }
+          }
+          portCombAttrs.emplace_back(portName, builder.getStringAttr(spec));
+        } else if (!isOutput && attr->name == "rsim_observer" && !sawObs) {
+          sawObs = true;
+          portObserverAttrs.push_back(portName);
+        }
+      }
+    };
+    inspect(port);
+    if (port.internalSymbol)
+      inspect(*port.internalSymbol);
+  };
 
   // It's used to tag where a hierarchical name is on the port list.
   unsigned int outputIdx = 0, inputIdx = 0;
@@ -1536,6 +1573,7 @@ Context::convertModuleHeader(const slang::ast::InstanceBodySymbol *module) {
       if (port.direction == ArgumentDirection::Out) {
         modulePorts.push_back({portName, type, hw::ModulePort::Output});
         portOutputIdx = outputIdx++;
+        recordPortAttrs(port, portName, /*isOutput=*/true);
       } else {
         if (port.direction == ArgumentDirection::InOut)
           type = moore::NetType::get(cast<moore::UnpackedType>(type));
@@ -1544,6 +1582,7 @@ Context::convertModuleHeader(const slang::ast::InstanceBodySymbol *module) {
         modulePorts.push_back({portName, type, hw::ModulePort::Input});
         arg = block->addArgument(type, portLoc);
         portInputIdx = inputIdx++;
+        recordPortAttrs(port, portName, /*isOutput=*/false);
       }
       lowering.ports.push_back(
           {port, portLoc, arg, portOutputIdx, portInputIdx});
@@ -1722,6 +1761,12 @@ Context::convertModuleHeader(const slang::ast::InstanceBodySymbol *module) {
   }
   if (!params.empty())
     moduleOp->setAttr("sv.parameters", builder.getDictionaryAttr(params));
+  if (!portCombAttrs.empty())
+    moduleOp->setAttr("rsim.port_comb",
+                      builder.getDictionaryAttr(portCombAttrs));
+  if (!portObserverAttrs.empty())
+    moduleOp->setAttr("rsim.port_observer",
+                      builder.getArrayAttr(portObserverAttrs));
 
   // Schedule the body to be lowered.
   moduleWorklist.push(module);

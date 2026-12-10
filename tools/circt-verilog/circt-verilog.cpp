@@ -175,6 +175,11 @@ struct CLOptions {
       cl::desc("Destructure arrays and structs into individual signals."),
       cl::init(false), cl::cat(cat)};
 
+  cl::list<std::string> rsimActorModules{
+      "rsim-actor-modules",
+      cl::desc("Stub these module definitions as actors before MooreToCore"),
+      cl::value_desc("names"), cl::CommaSeparated, cl::cat(cat)};
+
   //===--------------------------------------------------------------------===//
   // Include paths
   //===--------------------------------------------------------------------===//
@@ -345,6 +350,13 @@ static bool checkBytecodeOutputToConsole(raw_ostream &os) {
 /// command line options.
 static LogicalResult populatePasses(PassManager &pm) {
   populateVerilogToMoorePipeline(pm);
+  if (!opts.rsimActorModules.empty()) {
+    moore::StubActorsOptions stubOpts;
+    stubOpts.modules.assign(opts.rsimActorModules.begin(),
+                            opts.rsimActorModules.end());
+    pm.addPass(moore::createStubActors(stubOpts));
+    pm.addPass(mlir::createSymbolDCEPass());
+  }
   if (opts.loweringMode == LoweringMode::OutputIRMoore)
     return success();
   populateMooreToCorePipeline(pm);

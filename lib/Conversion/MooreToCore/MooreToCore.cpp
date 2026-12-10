@@ -407,7 +407,10 @@ struct SVModuleOpConversion : public OpConversionPattern<SVModuleOp> {
                                              op.getSymNameAttr(), *portInfo);
     if (auto svAttrs = sv::getSVAttributes(op))
       sv::setSVAttributes(hwModuleOp, svAttrs);
-    for (StringRef name : {"sv.definition", "sv.parameters"})
+    for (StringRef name :
+         {"sv.definition", "sv.parameters", "rsim.actor_comb",
+          "rsim.actor_observer", "rsim.actor_clock", "rsim.port_comb",
+          "rsim.port_observer"})
       if (auto attr = op->getAttr(name))
         hwModuleOp->setAttr(name, attr);
     // Make hw.module have the same visibility as the moore.module.

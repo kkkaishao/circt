@@ -57,5 +57,13 @@ def CreateVTables : Pass<"moore-create-vtables", "mlir::ModuleOp"> {
     let constructor = "circt::moore::createVTablesPass()";
 }
 
+def StubActors : Pass<"moore-stub-actors", "mlir::ModuleOp"> {
+    let summary = "Analyze and stub actor modules in Moore IR";
+    let options = [
+        ListOption<"modules", "modules", "std::string",
+                   "Module definition names to stub as actors">
+    ];
+}
+
 
 #endif // CIRCT_DIALECT_MOORE_MOOREPASSES_TD

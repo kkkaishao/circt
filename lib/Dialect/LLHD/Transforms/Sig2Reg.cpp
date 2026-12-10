@@ -55,6 +55,8 @@ void Sig2RegPass::promote(Operation *op) {
   // Not all net kinds are safe to promote with a single driver
   if (netOp) {
     switch (netOp.getKind()) {
+    case NetKind::Supply0:
+    case NetKind::Supply1:
     case NetKind::Tri:
     case NetKind::TriAnd:
     case NetKind::TriOr:
@@ -146,16 +148,12 @@ void Sig2RegPass::promote(Operation *op) {
       value = DelayOp::create(builder, drive.getLoc(), value, drive.getTime());
     }
   } else {
-    if (!signalOp) {
-      LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op
-                              << " (undriven with no initializer)\n");
-      ++numSkipped;
-      return;
-    }
-    value = signalOp.getInit();
+    if (signalOp)
+      value = signalOp.getInit();
     if (!value) {
-      // A signal without drive and initial value reads as zero.
-      auto type = signalOp.getType().getNestedType();
+      // A signal without drive and initial value, or an undriven net, reads as
+      // zero (or all ones for supply1).
+      auto type = cast<WrapperType>(op->getResult(0).getType()).getNestedType();
       auto width = hw::getBitWidth(type);
       if (width < 0) {
         LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op
@@ -163,8 +161,10 @@ void Sig2RegPass::promote(Operation *op) {
         ++numSkipped;
         return;
       }
+      bool ones = netOp && netOp.getKind() == NetKind::Supply1;
+      APInt bits = ones ? APInt::getAllOnes(width) : APInt::getZero(width);
       OpBuilder builder(op);
-      value = hw::ConstantOp::create(builder, op->getLoc(), APInt(width, 0));
+      value = hw::ConstantOp::create(builder, op->getLoc(), bits);
       if (value.getType() != type)
         value = hw::BitcastOp::create(builder, op->getLoc(), type, value);
     } else if (!matchPattern(value, m_Constant())) {

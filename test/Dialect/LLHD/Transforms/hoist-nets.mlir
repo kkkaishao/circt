@@ -76,3 +76,18 @@ hw.module @NetDefinedInProcessNotHoisted() {
     llhd.halt
   }
 }
+
+// CHECK-LABEL: @ReuseExistingProbe
+hw.module @ReuseExistingProbe(out out : i8) {
+  // CHECK: [[NET:%.+]] = llhd.net wire
+  // CHECK: [[P:%.+]] = llhd.prb_net [[NET]] {sv.namehint = "n"}
+  // CHECK-NOT: llhd.prb_net
+  %net = llhd.net wire : <i8>
+  %p = llhd.prb_net %net {sv.namehint = "n"} : i8
+  %r = llhd.combinational -> i8 {
+    %0 = llhd.prb_net %net : i8
+    // CHECK: llhd.yield [[P]] : i8
+    llhd.yield %0 : i8
+  }
+  hw.output %r : i8
+}

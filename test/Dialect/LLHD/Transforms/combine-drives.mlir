@@ -409,3 +409,50 @@ hw.module @NoInitialValue(in %u : i4) {
   %lo = llhd.sig.extract %v from %c0_i3 : <i8> -> <i4>
   llhd.assign %lo, %u : i4
 }
+
+// CHECK-LABEL: @NetSlices(
+hw.module @NetSlices(in %lo : i4, in %hi : i4, out o : i8) {
+  %c0_i3 = hw.constant 0 : i3
+  %c4_i3 = hw.constant 4 : i3
+  // CHECK: %w = llhd.net wire : <i8>
+  // CHECK: [[NEW:%.+]] = comb.concat %hi, %lo : i4, i4
+  // CHECK: llhd.assign_net %w, [[NEW]] : i8
+  // CHECK-NOT: llhd.net.extract
+  %w = llhd.net wire : <i8>
+  %a = llhd.net.extract %w from %c0_i3 : <i8> -> <i4>
+  %b = llhd.net.extract %w from %c4_i3 : <i8> -> <i4>
+  llhd.assign_net %a, %lo : i4
+  llhd.assign_net %b, %hi : i4
+  %p = llhd.prb_net %w : i8
+  hw.output %p : i8
+}
+
+// CHECK-LABEL: @PartialNet(
+hw.module @PartialNet(in %u : i4, out o : i8) {
+  %c0_i3 = hw.constant 0 : i3
+  // CHECK-DAG: %w = llhd.net wire : <i8>
+  // CHECK-DAG: [[ZERO:%.+]] = hw.constant 0 : i8
+  // CHECK-DAG: [[HI:%.+]] = comb.extract [[ZERO]] from 4
+  // CHECK-DAG: [[NEW:%.+]] = comb.concat [[HI]], %u
+  // CHECK-DAG: llhd.assign_net %w, [[NEW]]
+  %w = llhd.net wire : <i8>
+  %lo = llhd.net.extract %w from %c0_i3 : <i8> -> <i4>
+  llhd.assign_net %lo, %u : i4
+  %p = llhd.prb_net %w : i8
+  hw.output %p : i8
+}
+
+// CHECK-LABEL: @NetArrayAndStruct(
+hw.module @NetArrayAndStruct(in %u : i8, out o : !hw.array<2x!hw.struct<x: i8, y: i8>>) {
+  %true = hw.constant true
+  // CHECK: %w = llhd.net wire : <!hw.array<2xstruct<x: i8, y: i8>>>
+  // CHECK: llhd.assign_net %w,
+  // CHECK-NOT: llhd.net.array_get
+  // CHECK-NOT: llhd.net.struct_extract
+  %w = llhd.net wire : <!hw.array<2x!hw.struct<x: i8, y: i8>>>
+  %e = llhd.net.array_get %w[%true] : <!hw.array<2x!hw.struct<x: i8, y: i8>>>
+  %f = llhd.net.struct_extract %e["y"] : <!hw.struct<x: i8, y: i8>>
+  llhd.assign_net %f, %u : i8
+  %p = llhd.prb_net %w : !hw.array<2x!hw.struct<x: i8, y: i8>>
+  hw.output %p : !hw.array<2x!hw.struct<x: i8, y: i8>>
+}

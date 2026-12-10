@@ -120,3 +120,26 @@ module SplitFields(input clk, input [7:0] a, b, output [31:0] w);
   always @(posedge clk) t[1].y <= b;
   assign w = {t[0], t[1]};
 endmodule
+
+// Partially driven, slice-driven, undriven and supply nets are resolved.
+
+// CHECK-LABEL: hw.module @Nets(
+// CHECK-NOT: llhd.
+// CHECK: hw.output
+module Nets(input [3:0] a, b, output [7:0] w_full, w_part, w_undriven, output [3:0] w_sup);
+  wire [7:0] full;
+  assign full[3:0] = a;
+  assign full[7:4] = b;
+  assign w_full = full;
+
+  wire [7:0] part;
+  assign part[3:0] = a;
+  assign w_part = part;
+
+  wire [7:0] undriven;
+  assign w_undriven = undriven;
+
+  supply0 [1:0] gnd;
+  supply1 [1:0] vdd;
+  assign w_sup = {vdd, gnd};
+endmodule

@@ -220,10 +220,27 @@ hw.module @SkipNetPullKind(in %a : i42, out o : i42) {
   hw.output %p : i42
 }
 
-// CHECK-LABEL: hw.module @SkipUndrivenNet
-hw.module @SkipUndrivenNet(out o : i42) {
-  // CHECK: llhd.net
+// CHECK-LABEL: hw.module @PromoteUndrivenNet
+hw.module @PromoteUndrivenNet(out o : i42) {
+  // CHECK-NOT: llhd.
+  // CHECK: [[ZERO:%.+]] = hw.constant 0 : i42
+  // CHECK-NOT: llhd.
   %x = llhd.net wire : <i42>
   %p = llhd.prb_net %x : i42
+  // CHECK: hw.output [[ZERO]]
   hw.output %p : i42
+}
+
+// CHECK-LABEL: hw.module @PromoteSupplyNets
+hw.module @PromoteSupplyNets(out lo : i4, out hi : i4) {
+  // CHECK-NOT: llhd.
+  // CHECK-DAG: [[ZERO:%.+]] = hw.constant 0 : i4
+  // CHECK-DAG: [[ONES:%.+]] = hw.constant -1 : i4
+  // CHECK-NOT: llhd.
+  %gnd = llhd.net supply0 : <i4>
+  %vdd = llhd.net supply1 : <i4>
+  %p0 = llhd.prb_net %gnd : i4
+  %p1 = llhd.prb_net %vdd : i4
+  // CHECK: hw.output [[ZERO]], [[ONES]]
+  hw.output %p0, %p1 : i4, i4
 }

@@ -351,3 +351,36 @@ hw.module @WaitFirstPrints(in %a : i8) {
     cf.br ^wait(%a : i8)
   }
 }
+
+// CHECK-LABEL: @ConstantLiveAcrossWait(
+hw.module @ConstantLiveAcrossWait(in %a : i8, out y : i8) {
+  // A constant defined in the entry block and reused after the wait is not
+  // state across the wait.
+  // CHECK-NOT: llhd.process
+  // CHECK: llhd.combinational
+  %0 = llhd.process -> i8 {
+    %c1_i8 = hw.constant 1 : i8
+    cf.br ^body(%c1_i8 : i8)
+  ^resume:
+    cf.br ^body(%c1_i8 : i8)
+  ^body(%k: i8):
+    %1 = comb.add %a, %k : i8
+    llhd.wait yield (%1 : i8), (%a : i8), ^resume
+  }
+  hw.output %0 : i8
+}
+
+// CHECK-LABEL: @ObserveNetThroughProbe(
+hw.module @ObserveNetThroughProbe(out y : i8) {
+  %w = llhd.net wire : <i8>
+  %p0 = llhd.prb_net %w {sv.namehint = "w"} : i8
+  %p1 = llhd.prb_net %w : i8
+  // CHECK-NOT: llhd.process
+  // CHECK: llhd.combinational
+  %0 = llhd.process -> i8 {
+    cf.br ^body
+  ^body:
+    llhd.wait yield (%p1 : i8), (%p0 : i8), ^body
+  }
+  hw.output %0 : i8
+}

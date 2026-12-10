@@ -188,6 +188,9 @@ bool Lowering::matchControlFlow() {
   for (auto value : liveness.getLiveOut(waitOp->getBlock())) {
     if (value.getParentRegion()->isProperAncestor(&processOp.getBody()))
       continue;
+    if (auto *defOp = value.getDefiningOp();
+        defOp && defOp->hasTrait<OpTrait::ConstantLike>())
+      continue;
     LLVM_DEBUG({
       llvm::dbgs() << "Skipping process " << processOp.getLoc() << ": value ";
       value.print(llvm::dbgs(), OpPrintingFlags().skipRegions());
@@ -217,10 +220,10 @@ void Lowering::markObservedValues() {
     if (!op)
       continue;
 
-    // Look through probe ops to mark the probe signal as well, just in case
-    // there may be multiple probes of the same signal.
-    if (auto probeOp = dyn_cast<ProbeOp>(op))
-      markObserved(probeOp.getSignal());
+    // Look through probe ops to mark the probed signal or net as well, just in
+    // case there may be multiple probes of the same signal or net.
+    if (auto probeOp = dyn_cast<ProbeLikeOp>(op))
+      markObserved(probeOp.getProbed());
 
     // Look through operations that simply reshape incoming values into an
     // aggregate form from which any changes remain apparent.
@@ -299,7 +302,7 @@ bool Lowering::isObserved(Value value) {
     for (auto operand : op->getOperands()) {
       if (observedValues.contains(operand))
         continue;
-      if (isa<RefType>(operand.getType()))
+      if (isa<WrapperType>(operand.getType()))
         return false;
       auto *defOp = operand.getDefiningOp();
       if (!defOp || !isMemoryEffectFree(defOp))

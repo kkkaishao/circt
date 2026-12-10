@@ -66,10 +66,27 @@ void HoistNetsPass::hoistProbes(Region *region) {
     }
   }
 
+  auto findExistingProbe = [&](Value net) {
+    for (auto *user : net.getUsers())
+      if (auto probeOp = dyn_cast<ProbeNetOp>(user))
+        if (probeOp->getParentRegion()->isProperAncestor(region) &&
+            (!mayHaveSSADominance(*probeOp->getParentRegion()) ||
+             dominance.properlyDominates(probeOp.getOperation(), parentOp)))
+          return probeOp;
+    return ProbeNetOp{};
+  };
+
   OpBuilder builder(parentOp);
+  DenseMap<Value, ProbeNetOp> hoistedProbes;
   for (auto probe : probes) {
-    auto *clone = builder.clone(*probe);
-    probe.replaceAllUsesWith(clone);
+    auto &hoisted = hoistedProbes[probe.getNet()];
+    if (!hoisted) {
+      if (auto existing = findExistingProbe(probe.getNet()))
+        hoisted = existing;
+      else
+        hoisted = cast<ProbeNetOp>(builder.clone(*probe));
+    }
+    probe.replaceAllUsesWith(hoisted.getResult());
     probe.erase();
   }
 }

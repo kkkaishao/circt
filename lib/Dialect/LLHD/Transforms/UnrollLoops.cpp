@@ -662,6 +662,11 @@ void UnrollLoopsPass::runOnRegion(Operation *op, Region &body) {
 /// that the back-edges branch to. A header argument that every back-edge sets
 /// to the same value, which dominates the back-edges, is set to that value by
 /// the new latch. The other header arguments become arguments of the latch.
+///
+/// A header with back-edges through an `llhd.wait` and back-edges that are not
+/// first gets a new header in front of it, to which the entry edges and the
+/// back-edges through the wait branch, such that the other back-edges form a
+/// loop of their own.
 bool UnrollLoopsPass::mergeLatches(Operation *op, Region &body) {
   if (body.hasOneBlock())
     return false;
@@ -674,6 +679,70 @@ bool UnrollLoopsPass::mergeLatches(Operation *op, Region &body) {
     auto *header = cfgLoop->getHeader();
     SmallVector<Block *> latches;
     cfgLoop->getLoopLatches(latches);
+
+    // Find the back-edges whose path from the header passes an `llhd.wait`.
+    auto throughWait = [&](Block *latch) {
+      SmallPtrSet<Block *, 8> seen;
+      SmallVector<Block *> worklist{latch};
+      while (!worklist.empty()) {
+        auto *block = worklist.pop_back_val();
+        if (block == header || !seen.insert(block).second)
+          continue;
+        if (isa<WaitOp>(block->getTerminator()))
+          return true;
+        worklist.append(block->pred_begin(), block->pred_end());
+      }
+      return false;
+    };
+    SmallVector<Block *> innerLatches;
+    for (auto *latch : latches)
+      if (!throughWait(latch))
+        innerLatches.push_back(latch);
+    if (!innerLatches.empty() && innerLatches.size() != latches.size()) {
+      // The edges to the new header, and the header arguments that they all
+      // set to the same value that dominates them.
+      SmallVector<BlockOperand *> outerEdges;
+      for (auto &use : header->getUses())
+        if (!llvm::is_contained(innerLatches, use.getOwner()->getBlock()))
+          outerEdges.push_back(&use);
+      auto *outer = new Block();
+      body.getBlocks().insert(header->getIterator(), outer);
+      SmallVector<Value> args;
+      SmallVector<bool> forwarded;
+      for (auto arg : header->getArguments()) {
+        Value common;
+        bool same = true;
+        for (auto *edge : outerEdges) {
+          auto operands = cast<BranchOpInterface>(edge->getOwner())
+                              .getSuccessorOperands(edge->getOperandNumber());
+          Value value = operands[arg.getArgNumber()];
+          same &= !common || value == common;
+          common = value;
+        }
+        if (same && llvm::all_of(outerEdges, [&](auto *edge) {
+              return domInfo.properlyDominates(common, edge->getOwner());
+            })) {
+          args.push_back(common);
+          forwarded.push_back(false);
+          continue;
+        }
+        args.push_back(outer->addArgument(arg.getType(), arg.getLoc()));
+        forwarded.push_back(true);
+      }
+      auto builder = OpBuilder::atBlockEnd(outer);
+      cf::BranchOp::create(builder, header->front().getLoc(), header, args);
+      for (auto *edge : outerEdges) {
+        auto operands = cast<BranchOpInterface>(edge->getOwner())
+                            .getSuccessorOperands(edge->getOperandNumber());
+        SmallVector<Value> kept;
+        for (auto [i, isForwarded] : llvm::enumerate(forwarded))
+          if (isForwarded)
+            kept.push_back(operands[i]);
+        operands.getMutableForwardedOperands().assign(kept);
+        edge->set(outer);
+      }
+      return true;
+    }
     SmallVector<std::pair<Operation *, unsigned>> edges;
     for (auto *latch : latches) {
       auto *terminator = latch->getTerminator();

@@ -909,3 +909,31 @@ hw.module @TwoBackEdges(in %a : i1, out x : i42) {
   }
   hw.output %0 : i42
 }
+
+// CHECK-LABEL: @ProcessLoopAtWait
+hw.module @ProcessLoopAtWait(in %a : i42, out x : i42) {
+  %c0_i42 = hw.constant 0 : i42
+  %c1_i42 = hw.constant 1 : i42
+  %c2_i42 = hw.constant 2 : i42
+  // A loop whose header the wait of a process branches to, as the loop of an
+  // always_comb block that starts with it, gets a header of its own and is
+  // unrolled.
+  // CHECK: llhd.process
+  // CHECK-NOT: comb.icmp
+  // CHECK: llhd.wait
+  %0 = llhd.process -> i42 {
+    cf.br ^header(%c0_i42, %c0_i42 : i42, i42)
+  ^resume:
+    cf.br ^header(%c0_i42, %c0_i42 : i42, i42)
+  ^header(%i: i42, %x: i42):
+    %1 = comb.icmp slt %i, %c2_i42 : i42
+    cf.cond_br %1, ^body, ^wait
+  ^body:
+    %2 = comb.add %x, %a : i42
+    %ip = comb.add %i, %c1_i42 : i42
+    cf.br ^header(%ip, %2 : i42, i42)
+  ^wait:
+    llhd.wait yield (%x : i42), (%a : i42), ^resume
+  }
+  hw.output %0 : i42
+}

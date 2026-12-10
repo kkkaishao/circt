@@ -8,8 +8,10 @@ add_circt_dialect_library(CIRCTLLHDTransforms
   InlineCalls.cpp
   LowerProcesses.cpp
   Mem2Reg.cpp
+  MultiportMemories.cpp
   ProjectionUtils.cpp
   RemoveControlFlow.cpp
+  RemoveZeroInitials.cpp
   Sig2Reg.cpp
   UnrollLoops.cpp
   WrapProceduralOps.cpp

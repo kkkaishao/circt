@@ -143,4 +143,39 @@ def UnrollLoopsPass : Pass<"llhd-unroll-loops", "hw::HWModuleOp"> {
   }];
 }
 
+def RemoveZeroInitialsPass : Pass<"llhd-remove-zero-initials",
+                                  "hw::HWModuleOp"> {
+  let summary = "Remove processes that only set signals to zero once";
+  let description = [{
+    Remove `llhd.process` ops without `llhd.wait` whose results are only
+    driven to signals, and whose values driven to signals that are read are
+    zero. A value is zero if it is a zero constant, an array of zeros, an array
+    with a zero injected into zero, a mux of zeros, a block argument whose
+    incoming values are zero, or a probe of the driven signal. Such a process
+    is the `initial` block of a loop that sets a memory to zero. Also remove
+    the drives of zero without enable to a signal that a `seq.firreg` drives
+    as well, which such a loop becomes once it is unrolled. The drives are
+    removed, and the read signals without initial value get the initial value
+    zero.
+  }];
+  let dependentDialects = ["hw::HWDialect"];
+}
+
+def MultiportMemoriesPass : Pass<"llhd-multiport-memories",
+                                 "hw::HWModuleOp"> {
+  let summary = "Lower array signals written by several registers to memories";
+  let description = [{
+    Lower an `llhd.sig` of an array of integers to a `seq.firmem` with a write
+    port per drive, if it has several drives, each an unconditional drive of a
+    `seq.firreg` without reset, whose next value is
+    `comb.mux %en, (hw.array_inject %p[%addr], %data), %reg` with `%p` a probe
+    of the signal. These are the always blocks that write one element of a
+    memory each. The write port writes `%data` at `%addr` on the clock of the
+    register while `%en` is set. The probes of the signal must otherwise be
+    read by `hw.array_get` only, each of which becomes a read port without
+    latency.
+  }];
+  let dependentDialects = ["seq::SeqDialect"];
+}
+
 #endif // CIRCT_DIALECT_LLHD_LLHDPASSES_TD

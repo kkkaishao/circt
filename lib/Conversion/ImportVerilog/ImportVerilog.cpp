@@ -569,11 +569,18 @@ void circt::populateLlhdToCorePipeline(
   // to `comb.mux`.
   modulePM.addPass(createMapArithToCombPass(true));
 
+  // Remove the initial blocks that set memories to zero.
+  modulePM.addPass(llhd::createRemoveZeroInitialsPass());
+
   // Simplify module-level signals.
   modulePM.addPass(llhd::createCombineDrivesPass());
   modulePM.addPass(llhd::createSig2RegPass());
   modulePM.addPass(mlir::createCSEPass());
   modulePM.addPass(mlir::createCanonicalizerPass());
+
+  // Lower the memories that several always blocks write to multi-port
+  // memories.
+  modulePM.addPass(llhd::createMultiportMemoriesPass());
 
   // Map `seq.firreg` with array type and `hw.array_inject` self-feedback to
   // `seq.firmem` ops.

@@ -144,6 +144,12 @@ struct CLOptions {
       cl::desc("Interpret `always @(*)` as `always_comb`"), cl::init(true),
       cl::cat(cat)};
 
+  cl::opt<bool> lowerAlwaysLevelSensitiveAsComb{
+      "always-level-sensitive-as-comb",
+      cl::desc("Interpret `always` with an event list without edges, such as "
+               "`always @(a or b)`, as `always_comb`"),
+      cl::init(false), cl::cat(cat)};
+
   cl::opt<bool> detectMemories{
       "detect-memories",
       cl::desc("Detect memories and lower them to `seq.firmem`"),
@@ -362,6 +368,8 @@ static LogicalResult executeWithSources(MLIRContext *context,
     options.mode = ImportVerilogOptions::Mode::OnlyImport;
   options.debugInfo = opts.debugInfo;
   options.lowerAlwaysAtStarAsComb = opts.lowerAlwaysAtStarAsComb;
+  options.lowerAlwaysLevelSensitiveAsComb =
+      opts.lowerAlwaysLevelSensitiveAsComb;
 
   options.includeDirs = opts.includeDirs;
   options.includeSystemDirs = opts.includeSystemDirs;

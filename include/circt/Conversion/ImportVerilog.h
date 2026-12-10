@@ -59,6 +59,10 @@ struct ImportVerilogOptions {
   /// Interpret `always @(*)` as `always_comb`.
   bool lowerAlwaysAtStarAsComb = true;
 
+  /// Interpret `always` with an event list without edges, such as
+  /// `always @(a or b)`, as `always_comb`.
+  bool lowerAlwaysLevelSensitiveAsComb = false;
+
   //===--------------------------------------------------------------------===//
   // Include paths
   //===--------------------------------------------------------------------===//

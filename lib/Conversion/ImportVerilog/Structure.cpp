@@ -270,6 +270,17 @@ convertProcedureKind(slang::ast::ProceduralBlockKind kind) {
   llvm_unreachable("all procedure kinds handled");
 }
 
+/// Whether a timing control consists only of signal events without an edge or
+/// an `iff` condition, as in `@(a or b)`.
+static bool isLevelSensitive(const slang::ast::TimingControl &timing) {
+  if (auto *list = timing.as_if<slang::ast::EventListControl>())
+    return llvm::all_of(list->events,
+                        [](auto *event) { return isLevelSensitive(*event); });
+  auto *signal = timing.as_if<slang::ast::SignalEventControl>();
+  return signal && signal->edge == slang::ast::EdgeKind::None &&
+         !signal->iffCondition && !signal->expr.type->isEvent();
+}
+
 static moore::NetKind convertNetKind(slang::ast::NetType::NetKind kind) {
   switch (kind) {
   case slang::ast::NetType::Supply0:
@@ -954,13 +965,16 @@ struct ModuleVisitor : public BaseVisitor {
         syntax->kind == slang::syntax::SyntaxKind::ConcurrentAssertionMember)
       return context.convertStatement(procNode.getBody());
 
-    // Detect `always @(*) <stmt>` and convert to `always_comb <stmt>` if
-    // requested by the user.
-    if (context.options.lowerAlwaysAtStarAsComb) {
-      auto *stmt = procNode.getBody().as_if<slang::ast::TimedStatement>();
-      if (procNode.procedureKind == slang::ast::ProceduralBlockKind::Always &&
-          stmt &&
+    // Detect `always @(*) <stmt>` and `always @(a or b) <stmt>` and convert
+    // them to `always_comb <stmt>` if requested by the user.
+    auto *stmt = procNode.getBody().as_if<slang::ast::TimedStatement>();
+    if (procNode.procedureKind == slang::ast::ProceduralBlockKind::Always &&
+        stmt) {
+      if (context.options.lowerAlwaysAtStarAsComb &&
           stmt->timing.kind == slang::ast::TimingControlKind::ImplicitEvent)
+        return convertProcedure(moore::ProcedureKind::AlwaysComb, stmt->stmt);
+      if (context.options.lowerAlwaysLevelSensitiveAsComb &&
+          isLevelSensitive(stmt->timing))
         return convertProcedure(moore::ProcedureKind::AlwaysComb, stmt->stmt);
     }
 
